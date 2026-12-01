@@ -10,6 +10,9 @@ returns, in the style of NSE's Nifty200 Momentum 30 index:
   are sold and the new entrants are bought at equal weight.
 * Optionally, new buys are paused while a market symbol is below its 200-day
   average.
+* Optionally (``universe_size``), only the most traded stocks on each date are
+  ranked. Give the strategy every stock you have data for and let this pick
+  the list date by date, so that the test does not know today's index members.
 
 Run it on daily candles.
 """
@@ -25,7 +28,7 @@ from ..backtest.engine import Context
 from ..backtest.market import MarketData
 from ..costs import Product
 from .base import Strategy
-from .indicators import cross_sectional_z, sma
+from .indicators import cross_sectional_z, sma, top_by_turnover
 
 YEAR, HALF_YEAR = 252, 126
 
@@ -40,12 +43,14 @@ class MomentumRotation(Strategy):
         min_turnover: float = 5e7,
         market_filter: str | None = None,
         market_filter_days: int = 200,
+        universe_size: int | None = None,
     ) -> None:
         self.top_n = top_n
         self.rebalance_months = rebalance_months
         self.min_turnover = min_turnover  # median daily traded value in rupees
         self.market_filter = market_filter
         self.market_filter_days = market_filter_days
+        self.universe_size = universe_size  # rank only the N most traded stocks on each date
         self._score = pd.DataFrame()
         self._market_ok: pd.Series | None = None
         self._month: tuple[int, int] | None = None
@@ -64,6 +69,8 @@ class MomentumRotation(Strategy):
 
         turnover = (closes * volumes).rolling(60, min_periods=40).median()
         liquid = turnover >= self.min_turnover
+        if self.universe_size:
+            liquid &= top_by_turnover(closes, volumes, self.universe_size)
         ratio_12, ratio_6 = ratio_12.where(liquid), ratio_6.where(liquid)
         self._score = (cross_sectional_z(ratio_12) + cross_sectional_z(ratio_6)) / 2.0
 

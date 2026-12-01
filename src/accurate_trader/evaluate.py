@@ -47,6 +47,7 @@ class Evaluation:
     sensitivity: list[dict] = field(default_factory=list)
     verdict: str = ""
     reasons: list[str] = field(default_factory=list)
+    data_notes: list[str] = field(default_factory=list)  # what cleaning changed
 
 
 def _daily_closes(frame: pd.DataFrame) -> pd.Series:
@@ -80,6 +81,7 @@ def evaluate(
     benchmark: pd.DataFrame | None = None,
     benchmark_label: str = "",
     vary: dict[str, list] | None = None,
+    data_notes: list[str] | None = None,
 ) -> Evaluation:
     params = dict(params or {})
     config = config or EngineConfig()
@@ -100,6 +102,7 @@ def evaluate(
         last_bar=index[-1],
         symbols=data.symbols,
         capital=config.capital,
+        data_notes=list(data_notes or []),
     )
 
     def run(bps: float, overrides: dict | None = None):
@@ -252,12 +255,19 @@ def to_markdown(ev: Evaluation) -> str:
                 f"| {_cell(row, 'out_of_sample_sharpe', '{:.2f}')} | {row['out_of_sample_trades']} |"
             )
 
+    if ev.data_notes:
+        shown = ev.data_notes[:15]
+        lines += ["", "## Data cleaning applied", ""] + [f"- {note}" for note in shown]
+        if len(ev.data_notes) > len(shown):
+            lines.append(f"- and {len(ev.data_notes) - len(shown)} more (run `at check-data`)")
+
     lines += [
         "",
         "## Read this before trusting the numbers",
         "",
-        "- A symbol list taken from today's index leaves out stocks that were dropped or delisted, "
-        "which makes past results look better than they were.",
+        "- The data holds only stocks that are listed today. Delisted stocks are missing, and a "
+        "symbol list taken from today's index also leaves out the ones it dropped. Both make past "
+        "results look better than they were.",
         "- Slippage is an assumption until paper trading measures it.",
         "- Results are before tax.",
         "",

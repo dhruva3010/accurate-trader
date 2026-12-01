@@ -58,3 +58,18 @@ def cross_sectional_z(table: pd.DataFrame) -> pd.DataFrame:
     mean = table.mean(axis=1)
     spread = table.std(axis=1, ddof=0)
     return table.sub(mean, axis=0).div(spread.where(spread > 0, np.nan), axis=0)
+
+
+def top_by_turnover(
+    closes: pd.DataFrame, volumes: pd.DataFrame, n: int, days: int = 126
+) -> pd.DataFrame:
+    """True where a symbol is among the ``n`` most traded on that date.
+
+    Traded value is the median of close times volume over the last ``days``
+    rows, so each date's answer uses only that date and earlier ones. This
+    gives a stock list that could have been known at the time, unlike a list
+    of today's index members.
+    """
+    turnover = (closes * volumes).rolling(days, min_periods=days // 2).median()
+    rank = turnover.rank(axis=1, ascending=False, method="first")
+    return rank <= n

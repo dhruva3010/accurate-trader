@@ -149,6 +149,24 @@ def test_intraday_positions_are_closed_at_square_off_time():
     assert result.fills.iloc[1]["ts"].strftime("%H:%M") == "15:15"
 
 
+def test_square_off_is_earlier_while_the_market_closed_at_quarter_past_three():
+    # 3 August to 4 December 2026: normal trading in F&O stocks ended at 15:15.
+    rows = [(100, 100, 100, 100), (101, 101, 101, 101), (102, 103, 101, 103), (105, 105, 105, 105)]
+    result = run(rows, {0: lambda ctx: ctx.buy("X", 10, I)}, start="2026-09-01 15:08")
+    assert fills(result) == [("BUY", 10, 101.0, ""), ("SELL", 10, 102.0, "squareoff")]
+    assert result.fills.iloc[1]["ts"].strftime("%H:%M") == "15:10"
+
+    # The day before the change and the first day after it use 15:15 again.
+    for start in ("2026-07-31 15:08", "2026-12-07 15:08"):
+        longer = rows + [(105, 105, 105, 105)] * 3 + [(107, 107, 107, 107)]
+        result = run(longer, {0: lambda ctx: ctx.buy("X", 10, I)}, start=start)
+        assert result.fills.iloc[1]["ts"].strftime("%H:%M") == "15:15"
+        assert result.fills.iloc[1]["tag"] == "squareoff"
+
+    late = run(rows, {2: lambda ctx: ctx.buy("X", 10, I)}, start="2026-09-01 15:08")
+    assert late.rejections.iloc[0]["reason"] == "intraday order placed after square-off time"
+
+
 def test_new_intraday_orders_after_square_off_are_rejected():
     rows = [(100, 100, 100, 100)] * 4
     result = run(rows, {2: lambda ctx: ctx.buy("X", 10, I)}, start="2025-01-06 15:13")

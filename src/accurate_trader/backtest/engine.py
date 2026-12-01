@@ -17,7 +17,7 @@ How time works, which is what keeps results honest:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import time
+from datetime import date, time
 from enum import Enum
 from typing import TYPE_CHECKING
 
@@ -29,6 +29,10 @@ from .market import Bars, MarketData, day_number, time_of_day_ns, to_timestamp
 
 if TYPE_CHECKING:
     from ..strategies.base import Strategy
+
+
+def _time_ns(at: time) -> int:
+    return (at.hour * 3600 + at.minute * 60 + at.second) * 10**9
 
 
 class OrderType(str, Enum):
@@ -88,6 +92,13 @@ class Position:
     costs: float = 0.0
 
 
+#: Date ranges when intraday positions must be closed earlier than usual.
+#: From 3 August to 4 December 2026 normal trading in F&O stocks ended at 15:15
+#: and a closing auction followed, so there was nothing to trade against at 15:15.
+#: From 7 December 2026 normal trading runs to 15:30 again.
+DEFAULT_SQUAREOFF_EXCEPTIONS = ((date(2026, 8, 3), date(2026, 12, 4), time(15, 10)),)
+
+
 @dataclass(frozen=True)
 class EngineConfig:
     capital: float = 500_000.0
@@ -97,6 +108,8 @@ class EngineConfig:
     intraday_leverage: float = 1.0
     #: Intraday positions are closed at the first bar starting at or after this time.
     squareoff: time = time(15, 15)
+    #: (first day, last day, time) ranges that replace ``squareoff`` on those days.
+    squareoff_exceptions: tuple[tuple[date, date, time], ...] = DEFAULT_SQUAREOFF_EXCEPTIONS
     allow_intraday_short: bool = True
     #: Close whatever is still open on the last bar so every trade is counted.
     close_at_end: bool = True
@@ -219,8 +232,13 @@ class Backtester:
         self._trades: list[dict] = []
         self._rejections: list[dict] = []
         self._dp_charged: set[str] = set()
-        sq = self.config.squareoff
-        self._squareoff_ns = (sq.hour * 3600 + sq.minute * 60 + sq.second) * 10**9
+        self._squareoff_ns = _time_ns(self.config.squareoff)
+        epoch = date(1970, 1, 1).toordinal()
+        self._squareoff_exceptions = [
+            (first.toordinal() - epoch, last.toordinal() - epoch, _time_ns(at))
+            for first, last, at in self.config.squareoff_exceptions
+        ]
+        self._squareoff_day: tuple[int, int] = (-1, self._squareoff_ns)
 
     # ---- public ------------------------------------------------------
 
@@ -355,10 +373,21 @@ class Backtester:
         if (
             order.product is Product.INTRADAY
             and not order.reduce_only
-            and time_of_day_ns(self.now_ts) >= self._squareoff_ns
+            and time_of_day_ns(self.now_ts) >= self._squareoff_at(self.now_ts)
         ):
             return "intraday order placed after square-off time"
         return ""
+
+    def _squareoff_at(self, ts: int) -> int:
+        """Square-off time on the day of ``ts``, as nanoseconds since local midnight."""
+        day = day_number(ts)
+        if self._squareoff_day[0] != day:
+            at = self._squareoff_ns
+            for first, last, exception in self._squareoff_exceptions:
+                if first <= day <= last:
+                    at = exception
+            self._squareoff_day = (day, at)
+        return self._squareoff_day[1]
 
     def _reject(self, order: Order, reason: str) -> None:
         self.cancel(order, reason, OrderStatus.REJECTED)
@@ -393,7 +422,7 @@ class Backtester:
         self.last_bar_ts[symbol] = ts
         self.last_price[symbol] = o
 
-        if time_of_day_ns(ts) >= self._squareoff_ns:
+        if time_of_day_ns(ts) >= self._squareoff_at(ts):
             for order in list(self.pending.get(symbol, [])):
                 if order.product is Product.INTRADAY:
                     self.cancel(order, "square-off")
