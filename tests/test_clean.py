@@ -50,12 +50,22 @@ def test_rows_from_before_a_long_gap_are_dropped():
     assert "gap of" in notes[0] and "dropped 20 rows before 2019-09-19" in notes[0]
 
 
-def test_history_before_an_impossible_one_day_rise_is_dropped():
+def test_history_before_an_impossible_jump_is_dropped():
     closes = np.concatenate([wavy(30, 16.0), wavy(30, 32.0)])
     cleaned, notes = clean_daily("NMDC", daily(closes))
     assert len(cleaned) == 30
     assert cleaned["close"].min() > 30
-    assert "one-day rise" in notes[0]
+    assert "no overlap between the two days" in notes[0]
+
+
+def test_a_real_surge_that_overlaps_the_previous_day_is_left_alone():
+    # YESBANK on 2020-03-17: opened near the previous close and ran up 58% during the day.
+    frame = daily(np.concatenate([wavy(30, 37.0), wavy(30, 58.0)]))
+    day = frame.index[30]
+    frame.loc[day, ["open", "low", "high", "close"]] = [40.4, 39.0, 64.0, 58.65]
+    cleaned, notes = clean_daily("YESBANK", frame)
+    assert notes == []
+    pd.testing.assert_frame_equal(cleaned, frame)
 
 
 def test_coarsely_rounded_early_prices_are_dropped():
@@ -73,16 +83,21 @@ def test_a_listed_demerger_is_adjusted_out_and_turnover_is_kept():
     closes = np.concatenate([wavy(40, 4900.0), wavy(40, 2800.0)])
     frame = daily(closes, "2025-02-10")  # the 41st business day is 2025-04-07
     assert frame.index[40].date() == date(2025, 4, 7)
-    before = frame.iloc[39]
-    factor = frame.iloc[40]["open"] / before["close"]
+    # The ex-date opens at a stale price and only finds its level by the close.
+    frame.iloc[40, frame.columns.get_loc("open")] = 4400.0
+    frame.iloc[40, frame.columns.get_loc("high")] = 4400.0
+    before, ex_day = frame.iloc[39], frame.iloc[40]
+    factor = ex_day["close"] / before["close"]
 
     cleaned, notes = clean_daily("SIEMENS", frame)
     assert len(cleaned) == 80
     assert cleaned.iloc[39]["close"] == pytest.approx(before["close"] * factor)
     assert cleaned.iloc[39]["volume"] == pytest.approx(before["volume"] / factor)
-    # No fall is left on the ex-date, and later rows are untouched.
-    assert cleaned.iloc[40]["open"] == pytest.approx(cleaned.iloc[39]["close"])
-    pd.testing.assert_frame_equal(cleaned.iloc[40:], frame.iloc[40:])
+    # No fall is left on the ex-date, whose candle is flattened to its close.
+    assert cleaned.iloc[39]["close"] == pytest.approx(ex_day["close"])
+    assert cleaned.iloc[40][["open", "high", "low", "close"]].tolist() == [ex_day["close"]] * 4
+    assert cleaned.iloc[40]["volume"] == ex_day["volume"]
+    pd.testing.assert_frame_equal(cleaned.iloc[41:], frame.iloc[41:])
     assert big_falls(cleaned) == []
     assert "demerger" in notes[0]
 

@@ -8,6 +8,10 @@ warm-up intact across the boundary.
 
 Verdict rules:
 
+* FAIL when the account has lost more than half its starting capital before
+  the split at stressed slippage. The run is one continuous account, so a
+  strategy that loses its capital in sample has little left to trade with
+  out of sample, and too few trades there must not read as "not enough data".
 * INCONCLUSIVE when the out-of-sample part has fewer than 100 trades.
 * FAIL when the out-of-sample part loses money at stressed slippage.
 * PASS otherwise.
@@ -30,6 +34,8 @@ from .models import MARKET_TZ
 from .strategies.base import Strategy
 
 PERIODS = ("in sample", "out of sample")
+#: An in-sample loss beyond this share of starting capital fails the strategy outright.
+WIPEOUT_LOSS_PCT = 50.0
 
 
 @dataclass
@@ -158,8 +164,15 @@ def _decide(out: Evaluation, by_setting: dict) -> None:
     trades = stress.get("trades", 0)
     result = stress.get("total_return_pct", 0.0)
     reasons = []
+    lost_before = -by_setting["stress"]["in sample"].get("total_return_pct", 0.0)
 
-    if trades < MIN_TRADES:
+    if lost_before > WIPEOUT_LOSS_PCT:
+        out.verdict = "FAIL"
+        reasons.append(
+            f"Lost {lost_before:.2f}% of the starting capital in sample at stressed slippage, "
+            f"leaving little to trade with out of sample ({trades} trades there)."
+        )
+    elif trades < MIN_TRADES:
         out.verdict = "INCONCLUSIVE"
         reasons.append(
             f"Only {trades} trades out of sample; at least {MIN_TRADES} are needed to judge."

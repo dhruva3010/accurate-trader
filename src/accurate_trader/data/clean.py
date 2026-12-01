@@ -8,8 +8,10 @@ The problems below were all seen in Upstox daily history on 2 December 2026:
 * Prices of zero (VEDL in 2005, MAZDOCK in 2018).
 * Rows dated years before a stock was listed (360ONE, SBICARD), followed by
   a long gap.
-* One-day rises of 50% or more that no exchange price band would allow,
+* Days that trade entirely more than 50% above the whole of the day before,
   which mark a broken adjustment (CGPOWER on 2015-01-01, NMDC on 2022-10-27).
+  A real surge is different: its low still overlaps the previous day's range.
+  YESBANK rose 58% on 2020-03-17 and is left alone, as is its crash before.
 * Old prices so small after adjustment that they move in a few coarse steps
   (BAJFINANCE before mid-2010 has ten distinct closes in two years).
 * Demergers, which Upstox does not adjust for. The stock falls by the value
@@ -35,7 +37,7 @@ PRICE_COLUMNS = ["open", "high", "low", "close"]
 
 #: A gap this long between two candles is treated as a fresh listing.
 MAX_GAP_DAYS = 120
-#: A one-day rise above this is treated as a data break, not a real move.
+#: A day whose low is this far above the previous day's high is a data break.
 MAX_DAILY_RISE = 0.50
 #: Share of unchanged closes over a year above which prices are too coarse to use.
 MAX_UNCHANGED_SHARE = 0.40
@@ -44,9 +46,12 @@ UNCHANGED_WINDOW = 252
 BIG_FALL = 0.40
 
 #: Ex-dates of demergers confirmed from public announcements. Prices before
-#: each date are scaled by (open on the ex-date / previous close), so the fall
-#: caused by the demerger disappears. The market's own move that morning is
-#: absorbed into the factor, which is a small error on one day.
+#: each date are scaled by (close on the ex-date / previous close), so the fall
+#: caused by the demerger disappears, and the ex-date candle is flattened to
+#: its close. The close is used because the new price is only discovered
+#: during that day: ADANIENT opened its ex-date at 573 against a previous close
+#: of 637 and closed at 110. The cost is that the stock's own move on the
+#: ex-date is treated as zero, a small error on one day.
 DEMERGERS: dict[str, tuple[date, ...]] = {
     "ADANIENT": (date(2015, 6, 3),),   # ports, power and transmission businesses
     "CGPOWER": (date(2016, 3, 15),),   # consumer products business
@@ -64,12 +69,14 @@ def _adjust_demergers(symbol: str, frame: pd.DataFrame, notes: list[str]) -> pd.
         if not before.any() or not on_day.any():
             continue
         previous_close = float(frame.loc[before, "close"].iloc[-1])
-        factor = float(frame.loc[on_day, "open"].iloc[0]) / previous_close
+        ex_close = float(frame.loc[on_day, "close"].iloc[0])
+        factor = ex_close / previous_close
         if not 0.0 < factor < 1.0:
             continue
         frame = frame.copy()
         frame.loc[before, PRICE_COLUMNS] *= factor
         frame.loc[before, "volume"] /= factor
+        frame.loc[on_day, PRICE_COLUMNS] = ex_close
         notes.append(
             f"scaled prices before {ex_date} by {factor:.4f} for the demerger on that date"
         )
@@ -89,11 +96,12 @@ def _last_break(frame: pd.DataFrame) -> tuple[int, str]:
         keep_from = int(wide[-1]) + 1
         reason = f"a gap of {int(gaps[wide[-1]])} days"
 
-    rises = np.flatnonzero(close[1:] / close[:-1] - 1.0 > MAX_DAILY_RISE)
-    if len(rises) and int(rises[-1]) + 1 > keep_from:
-        i = int(rises[-1])
+    low, high = frame["low"].to_numpy(), frame["high"].to_numpy()
+    jumps = np.flatnonzero(low[1:] > (1.0 + MAX_DAILY_RISE) * high[:-1])
+    if len(jumps) and int(jumps[-1]) + 1 > keep_from:
+        i = int(jumps[-1])
         keep_from = i + 1
-        reason = f"a one-day rise of {100 * (close[i + 1] / close[i] - 1):.0f}%"
+        reason = f"a jump of {100 * (close[i + 1] / close[i] - 1):.0f}% with no overlap between the two days"
 
     unchanged = pd.Series(np.diff(close) == 0.0)
     share = unchanged.rolling(UNCHANGED_WINDOW, min_periods=UNCHANGED_WINDOW // 2).mean()
