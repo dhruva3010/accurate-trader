@@ -327,3 +327,20 @@ def test_history_never_includes_future_bars():
 
     run(rows, {0: look, 2: look})
     assert seen == {"09:15": [100.0], "09:17": [100.0, 101.0, 102.0]}
+
+
+def test_exits_free_their_funds_before_entries_on_the_same_bar():
+    # All capital is in one stock. On one bar the strategy sells it and buys another.
+    # Symbols are processed alphabetically, so the names put the buy first on purpose.
+    flat = [(100, 100, 100, 100)] * 4
+    frames = {"AAA_BUY": make_candles(flat), "ZZZ_SELL": make_candles(flat)}
+
+    def rotate(ctx):
+        ctx.close("ZZZ_SELL", D)
+        ctx.buy("AAA_BUY", 990, D)
+
+    result = run(frames, {0: lambda ctx: ctx.buy("ZZZ_SELL", 990, D), 1: rotate})
+    assert result.rejections.empty
+    assert [(f.symbol, f.side) for f in result.fills.itertuples()][:3] == [
+        ("ZZZ_SELL", "BUY"), ("ZZZ_SELL", "SELL"), ("AAA_BUY", "BUY"),
+    ]

@@ -112,10 +112,11 @@ class BacktestResult:
     orders: pd.DataFrame  # every order placed, filled or not
     rejections: pd.DataFrame  # orders the engine refused, with the reason
 
-    def metrics(self) -> dict:
+    def metrics(self, start: pd.Timestamp | None = None, end: pd.Timestamp | None = None) -> dict:
+        """Metrics for the whole run, or for the part from ``start`` up to ``end``."""
         from .metrics import compute_metrics
 
-        return compute_metrics(self)
+        return compute_metrics(self, start, end)
 
 
 class Context:
@@ -138,6 +139,10 @@ class Context:
     @property
     def cash(self) -> float:
         return self._e.cash
+
+    @property
+    def config(self) -> "EngineConfig":
+        return self._e.config
 
     @property
     def equity(self) -> float:
@@ -235,14 +240,23 @@ class Backtester:
             current_day = day
             self.step, self.now_ts = step, ts
 
+            bars_now = []
             for symbol in sorted(self._active_symbols()):
                 bars = self.data.bars(symbol)
                 i = bars.index_of(ts)
                 if i >= 0:
-                    self._process_bar(
-                        symbol, ts, float(bars.open[i]), float(bars.high[i]),
-                        float(bars.low[i]), float(bars.close[i]),
+                    bars_now.append(
+                        (symbol, float(bars.open[i]), float(bars.high[i]),
+                         float(bars.low[i]), float(bars.close[i]))
                     )
+            # Everything that happens at the open comes first, across all symbols, so
+            # that square-offs and market exits free their funds before entries are tried.
+            for symbol, o, _, _, _ in bars_now:
+                self._open_bar(symbol, ts, o)
+            for symbol, o, h, l, _ in bars_now:
+                self._process_bar(symbol, ts, o, h, l)
+            for symbol, _, _, _, c in bars_now:
+                self.last_price[symbol] = c
             self._mark_prices(ts)
             equity[step] = self.equity()
             exposure[step] = self._gross_exposure()
@@ -374,11 +388,11 @@ class Backtester:
             if end:
                 self.last_price[symbol] = float(bars.close[end - 1])
 
-    def _process_bar(self, symbol: str, ts: int, o: float, h: float, l: float, c: float) -> None:
+    def _open_bar(self, symbol: str, ts: int, o: float) -> None:
+        """Square-off and market exits, which all happen at the bar's open."""
         self.last_bar_ts[symbol] = ts
         self.last_price[symbol] = o
 
-        # 1. Intraday square-off.
         if time_of_day_ns(ts) >= self._squareoff_ns:
             for order in list(self.pending.get(symbol, [])):
                 if order.product is Product.INTRADAY:
@@ -386,8 +400,16 @@ class Backtester:
             if (symbol, Product.INTRADAY) in self.positions:
                 self._flatten(symbol, Product.INTRADAY, o, ts, "squareoff")
 
-        # 2. Orders placed on earlier bars, in the order a real session would hit them:
-        #    opens first, then protective stops, then entries, then profit targets.
+        for order in list(self.pending.get(symbol, [])):
+            if order.created_step >= self.step or order.type is not OrderType.MARKET:
+                continue
+            pos = self.positions.get((symbol, order.product))
+            if pos is not None and (pos.qty > 0) == (order.side is Side.SELL):
+                self._execute(order, o, ts)
+
+    def _process_bar(self, symbol: str, ts: int, o: float, h: float, l: float) -> None:
+        # Orders placed on earlier bars, in the order a real session would hit them:
+        # opens first, then protective stops, then entries, then profit targets.
         eligible = [x for x in self.pending.get(symbol, []) if x.created_step < self.step]
         eligible.sort(key=lambda x: (_priority(x), x.id))
         for order in eligible:
@@ -399,8 +421,6 @@ class Backtester:
             opened = self._execute(order, raw, ts)
             if opened:
                 self._check_children_on_entry_bar(order, raw, o, h, l, ts)
-
-        self.last_price[symbol] = c
 
     def _check_children_on_entry_bar(
         self, entry: Order, entry_raw: float, o: float, h: float, l: float, ts: int
