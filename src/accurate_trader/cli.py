@@ -27,7 +27,7 @@ def _symbols(args: argparse.Namespace) -> list[str]:
     if args.symbols:
         symbols += [s.strip() for s in args.symbols.split(",")]
     if args.symbols_file:
-        for line in Path(args.symbols_file).read_text().splitlines():
+        for line in Path(args.symbols_file).read_text(encoding="utf-8-sig").splitlines():
             line = line.split("#")[0].strip()
             if line:
                 symbols.append(line.split(",")[0].strip())
@@ -147,7 +147,9 @@ def cmd_backtest(args: argparse.Namespace, settings: Settings) -> int:
         result.fills.to_csv(out / "fills.csv", index=False)
         result.rejections.to_csv(out / "rejections.csv", index=False)
         result.equity.to_csv(out / "equity.csv")
-        (out / "metrics.json").write_text(json.dumps(metrics, indent=2, default=float))
+        (out / "metrics.json").write_text(
+            json.dumps(metrics, indent=2, default=float), encoding="utf-8"
+        )
         print(f"\nSaved trades, fills, equity and metrics to {out}/")
     return 0
 
@@ -197,13 +199,14 @@ def cmd_evaluate(args: argparse.Namespace, settings: Settings) -> int:
     if args.out:
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
-        (out / "report.md").write_text(report)
+        (out / "report.md").write_text(report, encoding="utf-8")
         (out / "evaluation.json").write_text(
             json.dumps(
                 {"verdict": ev.verdict, "reasons": ev.reasons, "rows": ev.rows,
                  "benchmark": ev.benchmark, "sensitivity": ev.sensitivity},
                 indent=2, default=float,
-            )
+            ),
+            encoding="utf-8",
         )
         print(f"Saved report.md and evaluation.json to {out}/")
     return 0
@@ -269,7 +272,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _use_utf8_output() -> None:
+    """Print as UTF-8 everywhere.
+
+    Windows gives a redirected or piped program its legacy code page, which
+    has no rupee sign, so printing a report there would fail.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _use_utf8_output()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
     pd.set_option("display.width", 160)
     args = build_parser().parse_args(argv)

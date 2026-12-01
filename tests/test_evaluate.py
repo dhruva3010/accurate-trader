@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 from datetime import date
 
 import numpy as np
@@ -132,10 +135,10 @@ def test_command_line_evaluate_writes_a_report(tmp_path, monkeypatch, capsys):
         "--benchmark", "NIFTYBEES", "--out", str(out),
     ])
     assert code == 0
-    report = (out / "report.md").read_text()
+    report = (out / "report.md").read_text(encoding="utf-8")
     assert "Parameters: fast=10, slow=30" in report
     assert "## Buy and hold NIFTYBEES" in report
-    saved = json.loads((out / "evaluation.json").read_text())
+    saved = json.loads((out / "evaluation.json").read_text(encoding="utf-8"))
     assert saved["verdict"] in ("PASS", "FAIL", "INCONCLUSIVE")
     assert len(saved["sensitivity"]) == 3
 
@@ -147,3 +150,26 @@ def test_command_line_rejects_unknown_strategy_settings(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit, match="Bad --param"):
         main(["backtest", "--strategy", "sma-cross", "--symbols", "TCS", "--param", "nope=1"])
+
+
+def test_reports_survive_a_legacy_code_page(tmp_path):
+    """On Windows a piped program gets a code page with no rupee sign. Nothing may crash."""
+    data_dir = tmp_path / "data"
+    CandleStore(data_dir).write("TCS", Interval.parse("1d"), noisy(seed=2))
+    symbols = tmp_path / "list.txt"
+    symbols.write_bytes(b"\xef\xbb\xbfTCS\r\n")  # as Notepad saves it, with a byte order mark
+    out = tmp_path / "runs" / "sma"
+    env = {
+        **os.environ,
+        "AT_DATA_DIR": str(data_dir),
+        # Make the default text encoding ASCII and the terminal encoding cp1252.
+        "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252",
+    }
+    done = subprocess.run(
+        [sys.executable, "-m", "accurate_trader.cli", "evaluate", "--strategy", "sma-cross",
+         "--symbols-file", str(symbols), "--split", "2023-06-01", "--out", str(out)],
+        cwd=tmp_path, env=env, capture_output=True,
+    )
+    assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
+    assert "₹" in done.stdout.decode("utf-8")
+    assert "₹" in (out / "report.md").read_text(encoding="utf-8")
