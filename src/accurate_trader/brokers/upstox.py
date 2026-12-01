@@ -127,6 +127,21 @@ def parse_candles(payload: dict) -> pd.DataFrame:
     return normalise_candles(frame.set_index("ts"))
 
 
+def _at_midnight(candles: pd.DataFrame) -> pd.DataFrame:
+    """Stamp each daily or longer candle at midnight of its trading day.
+
+    Upstox stamps most daily candles at 00:00, but not all. Seen on the live
+    API on 2 December 2026: ABB and about 160 other Nifty 200 stocks carry
+    09:15 (sometimes 09:16 or later) from 2015-12-31 to 2018-11-30, TECHM
+    carries 12:00 from 2006, and 2015-12-31 arrives twice, once with each
+    stamp and the same prices. Left alone, one trading day would occupy
+    several points on a backtest's shared timeline.
+    """
+    out = candles.copy()
+    out.index = out.index.normalize()
+    return normalise_candles(out)
+
+
 class UpstoxBroker(Broker):
     name = "upstox"
 
@@ -212,7 +227,8 @@ class UpstoxBroker(Broker):
         frames = [f for f in frames if not f.empty]
         if not frames:
             return empty_candles()
-        return normalise_candles(pd.concat(frames))
+        candles = normalise_candles(pd.concat(frames))
+        return candles if interval.is_intraday else _at_midnight(candles)
 
     @staticmethod
     def _candle_url(instrument: Instrument, interval: Interval, start: date, end: date) -> str:

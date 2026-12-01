@@ -10,7 +10,7 @@ Release 1 covers backtesting and paper trading only. It places no live orders.
 | --- | --- | --- |
 | 1 | Strategy research and shortlist | Done |
 | 2 | Data layer and backtest engine | Done |
-| 3 | Shortlisted strategies and the evaluation command | Code done. Not yet run on real data |
+| 3 | Shortlisted strategies and the evaluation command | Code done. Daily strategies run once on real data (see First results). Intraday strategies not run yet |
 | 4 | Paper trading on the live Upstox feed | Later |
 | 5 | News agent | Later |
 
@@ -78,11 +78,23 @@ at evaluate --strategy orb --symbols-file universes/nifty100.txt --interval 1m \
 
 A pass means the strategy survived this test. It does not mean it will make money.
 
-Symbol list files are plain text with one trading symbol per line. They are not included yet, so create `universes/nifty100.txt` and similar from the current index constituents.
+Symbol list files are plain text with one trading symbol per line. `universes/nifty100.txt` and `universes/nifty200.txt` hold the index members on 2 December 2026, taken from NSE's official files. They are today's members, not the members on each past date, which matters a great deal (see First results).
+
+## First results on real data
+
+Run on 2 December 2026 with daily candles from 2005, split at 2019-01-01, starting capital ₹5,00,000. The out-of-sample figures are at stressed slippage, after all costs.
+
+| Strategy | Symbols | Verdict | Out of sample | Buy and hold NIFTYBEES | What it means |
+| --- | --- | --- | --- | --- | --- |
+| `momentum` | NIFTY 200 | PASS | +1039%, drawdown 38% | +160%, drawdown 36% | Not trustworthy yet. See below |
+| `rsi2` | NIFTY 100 | FAIL | -40%, drawdown 43% | +160%, drawdown 36% | About 0.1% profit per trade before stress, so slippage decides the result |
+| `index-trend` | NIFTYBEES, BANKBEES | INCONCLUSIVE | +46%, drawdown 13% | +152%, drawdown 42% (both ETFs) | Only 12 trades. It cut the drawdown and gave up most of the return |
+
+The momentum number is inflated by the symbol list. The list is today's NIFTY 200, so it already contains the stocks that went on to multiply. The 47 symbols whose data starts in 2017 or later produced about 45% of the out-of-sample profit. The result needs a symbol list built only from what was known on each date before it means anything.
 
 ## Data limits
 
-Upstox serves daily candles from January 2000 and minute candles from January 2022. Requests are split automatically to respect its per-request limits (one month for 1 to 15 minute candles, one quarter for longer intraday candles, under a decade for daily) and its rate limits.
+Upstox serves daily candles from January 2000 and minute candles from January 2022. On 2 December 2026 the instrument file and the candle history both answered without an access token. Requests are split automatically to respect its per-request limits (one month for 1 to 15 minute candles, one quarter for longer intraday candles, under a decade for daily) and its rate limits.
 
 ## How the backtester stays honest
 
@@ -132,9 +144,17 @@ tests/          run with `pytest`
 
 ## Known gaps
 
-- The Upstox adapter is tested against the documented response format with recorded-style responses. It has not yet been run against the live API.
-- Candles are used as Upstox returns them. Whether they are adjusted for splits and bonuses still has to be confirmed.
+Found when the Upstox adapter was first run against the live API on 2 December 2026:
+
+- Splits and bonuses are adjusted in Upstox candles. Demergers are not. Five were seen in the NIFTY 200 history (ADANIENT 2015, CGPOWER 2016, SIEMENS 2025, TMPV 2025, VEDL 2026), and each shows up as a one-day fall of 40% or more that a real holder did not suffer.
+- Some history is wrong: rows dated before a stock was listed (360ONE, SBICARD, MAZDOCK), prices of zero (VEDL in 2005, MAZDOCK in 2018), and old prices rounded so hard after adjustment that returns are meaningless (BAJFINANCE before mid-2010). None of this is cleaned yet.
+- Daily candles are not always stamped at midnight by Upstox. The adapter now moves them to midnight and keeps one row per day. Daily files downloaded before that fix must be deleted and downloaded again.
+- From 3 August to 4 December 2026 normal trading in F&O stocks ended at 15:15 and a closing auction followed, so minute bars from 15:15 on have no volume in that period. The backtester squares off intraday positions at 15:15, which is slightly too late there. From 7 December 2026 normal trading runs to 15:30 again.
+- The latest day's candles can arrive late. Download the morning after.
+
+Still open from before:
+
+- Symbol lists are today's index members. Dropped and delisted stocks are missing, which flatters past results.
 - ETF charges differ slightly from stock charges and are not modelled separately yet.
-- No strategy has been run on real market data yet, so there are no real results. The tests use synthetic prices that only prove each rule behaves as written.
-- Index symbol lists are not included. Lists built from today's constituents leave out dropped and delisted stocks, which flatters past results.
 - The intraday strategies assume intraday short selling is allowed for every symbol, which is not true of every stock on every day.
+- The intraday strategies (`orb`, `vwap-trend`) have not been run on real data.
