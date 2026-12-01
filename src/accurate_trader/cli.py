@@ -16,9 +16,9 @@ from .brokers.base import BrokerError
 from .brokers.upstox import UpstoxBroker
 from .config import Settings
 from .costs import CostModel, Product, SlippageModel
-from .data import CandleStore, download_candles
+from .data import CandleStore, big_falls, clean_daily, download_candles
 from .evaluate import evaluate, to_markdown
-from .models import Interval
+from .models import MARKET_TZ, Interval
 from .strategies import REGISTRY
 
 
@@ -62,17 +62,41 @@ def _params(pairs: list[str] | None) -> dict:
     return out
 
 
-def _load_frames(args: argparse.Namespace, store: CandleStore, interval: Interval) -> dict:
-    frames, missing = {}, []
+def _read(store: CandleStore, symbol: str, interval: Interval, args: argparse.Namespace):
+    """Stored candles for one symbol and the cleaning notes for it.
+
+    Daily candles are cleaned over their whole history first, then cut to the
+    requested dates, so the result does not depend on the dates asked for.
+    """
+    if interval.unit != "days" or getattr(args, "raw", False):
+        return store.read(symbol, interval, args.start, args.end), []
+    frame, notes = clean_daily(symbol, store.read(symbol, interval))
+    if args.start is not None:
+        frame = frame[frame.index >= pd.Timestamp(args.start, tz=MARKET_TZ)]
+    if args.end is not None:
+        frame = frame[frame.index < pd.Timestamp(args.end, tz=MARKET_TZ) + pd.Timedelta(days=1)]
+    return frame, notes
+
+
+def _load_frames(
+    args: argparse.Namespace, store: CandleStore, interval: Interval
+) -> tuple[dict, list[str]]:
+    """Candles for every requested symbol, and one line per symbol that cleaning changed."""
+    frames, missing, notes = {}, [], []
     for symbol in _symbols(args):
-        frame = store.read(symbol, interval, args.start, args.end)
+        frame, changes = _read(store, symbol, interval, args)
+        notes += [f"{symbol}: {change}" for change in changes]
         if frame.empty:
             missing.append(symbol)
         else:
             frames[symbol] = frame
     if missing:
-        print(f"No stored {interval} candles for: {', '.join(missing)}. Run `at download` first.")
-    return frames
+        shown = ", ".join(missing[:20]) + (f" and {len(missing) - 20} more" if len(missing) > 20 else "")
+        print(f"No usable {interval} candles for: {shown}. Run `at download` first.")
+    if notes:
+        print(f"Cleaning changed {len({n.split(':')[0] for n in notes})} symbols. "
+              "Run `at check-data` to see each change.")
+    return frames, notes
 
 
 def _strategy(args: argparse.Namespace):
@@ -127,7 +151,7 @@ def cmd_costs(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def cmd_backtest(args: argparse.Namespace, settings: Settings) -> int:
-    frames = _load_frames(args, CandleStore(settings.data_dir), Interval.parse(args.interval))
+    frames, _ = _load_frames(args, CandleStore(settings.data_dir), Interval.parse(args.interval))
     if not frames:
         return 1
 
@@ -157,13 +181,13 @@ def cmd_backtest(args: argparse.Namespace, settings: Settings) -> int:
 def cmd_evaluate(args: argparse.Namespace, settings: Settings) -> int:
     interval = Interval.parse(args.interval)
     store = CandleStore(settings.data_dir)
-    frames = _load_frames(args, store, interval)
+    frames, notes = _load_frames(args, store, interval)
     if not frames:
         return 1
 
     benchmark = None
     if args.benchmark:
-        benchmark = store.read(args.benchmark.upper(), interval, args.start, args.end)
+        benchmark, _ = _read(store, args.benchmark.upper(), interval, args)
         if benchmark.empty:
             print(f"No stored {interval} candles for the benchmark {args.benchmark}.")
             return 1
@@ -190,6 +214,7 @@ def cmd_evaluate(args: argparse.Namespace, settings: Settings) -> int:
             benchmark=benchmark,
             benchmark_label=f"Buy and hold {args.benchmark.upper()}" if args.benchmark else "",
             vary=vary,
+            data_notes=notes,
         )
     except ValueError as exc:
         print(f"Error: {exc}")
@@ -209,6 +234,27 @@ def cmd_evaluate(args: argparse.Namespace, settings: Settings) -> int:
             encoding="utf-8",
         )
         print(f"Saved report.md and evaluation.json to {out}/")
+    return 0
+
+
+def cmd_check_data(args: argparse.Namespace, settings: Settings) -> int:
+    """Show what cleaning changes in stored daily candles, and the falls it leaves alone."""
+    store = CandleStore(settings.data_dir)
+    interval = Interval.parse("1d")
+    symbols = _symbols(args) if (args.symbols or args.symbols_file) else store.symbols(interval)
+    changed = falls = 0
+    for symbol in symbols:
+        frame, notes = clean_daily(symbol, store.read(symbol, interval))
+        for note in notes:
+            print(f"{symbol:<14}{note}")
+        changed += bool(notes)
+        for day, before, after in big_falls(frame):
+            falls += 1
+            print(f"{symbol:<14}UNEXPLAINED fall on {day}: {before:.2f} to {after:.2f} "
+                  f"({100 * (after / before - 1):.0f}%)")
+    print(f"\n{len(symbols)} symbols checked. Cleaning changes {changed}. "
+          f"{falls} one-day falls beyond 40% are left as they are: each is either a real "
+          "crash or a demerger that is not in the list yet.")
     return 0
 
 
@@ -251,6 +297,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--slippage-bps", type=float, default=5.0, help="slippage per side in basis points")
         p.add_argument("--leverage", type=float, default=1.0,
                        help="intraday exposure allowed per rupee of equity (default 1, no leverage)")
+        p.add_argument("--raw", action="store_true",
+                       help="use daily candles exactly as stored, without cleaning")
+
+    p = sub.add_parser("check-data", help="show what cleaning changes in stored daily candles")
+    add_symbols(p)
+    p.set_defaults(func=cmd_check_data)
 
     p = sub.add_parser("backtest", help="run a strategy on stored candles")
     add_run(p)

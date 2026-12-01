@@ -12,7 +12,7 @@ from accurate_trader.strategies import (
     Rsi2Pullback,
     VwapTrend,
 )
-from accurate_trader.strategies.indicators import atr, rsi, session_vwap, sma
+from accurate_trader.strategies.indicators import atr, rsi, session_vwap, sma, top_by_turnover
 
 FREE = dict(costs=ZERO_COSTS, slippage=SlippageModel(0))
 
@@ -368,3 +368,61 @@ def test_every_shortlisted_strategy_is_registered():
 def test_orb_liquidity_floor_excludes_thin_stocks():
     frames, _ = orb_frames({"A": (GREEN, BREAK_UP, 5000.0)})
     assert backtest(frames, OpeningRangeBreakout(min_avg_volume=100_000.0)).orders.empty
+
+
+# ---- stock lists known at the time -----------------------------------
+
+
+def test_top_by_turnover_picks_the_most_traded_using_only_the_past():
+    days = 200
+    index = pd.bdate_range("2023-01-02", periods=days, tz="Asia/Kolkata")
+    closes = pd.DataFrame(100.0, index=index, columns=["A", "B", "C"])
+    volumes = pd.DataFrame({"A": 3000.0, "B": 2000.0, "C": 1000.0}, index=index)
+    volumes.loc[index[100]:, "C"] = 9000.0  # C becomes the most traded from day 100
+
+    member = top_by_turnover(closes, volumes, 2, days=20)
+    assert not member.iloc[:9].any().any()  # too little history to rank anything
+    assert member.iloc[50].to_dict() == {"A": True, "B": True, "C": False}
+    # The median over 20 days turns once C has been busy for more than half of them.
+    assert member.iloc[105].to_dict() == {"A": True, "B": True, "C": False}
+    assert member.iloc[115].to_dict() == {"A": True, "B": False, "C": True}
+    # What it said on a day does not change when later days are removed.
+    earlier = top_by_turnover(closes.iloc[:106], volumes.iloc[:106], 2, days=20)
+    pd.testing.assert_frame_equal(earlier, member.iloc[:106])
+
+
+def test_momentum_ranks_only_the_most_traded_stocks_when_given_a_universe_size():
+    frames = momentum_frames()
+    for symbol in ("FAST", "QUICK"):
+        frames[symbol]["volume"] = 1_000.0  # the leaders are the least traded
+    everything = backtest(frames, MomentumRotation(top_n=2, min_turnover=0.0))
+    assert {"FAST", "QUICK"} <= set(everything.fills["symbol"])
+    limited = backtest(frames, MomentumRotation(top_n=2, min_turnover=0.0, universe_size=4))
+    assert not limited.fills.empty
+    assert not {"FAST", "QUICK"} & set(limited.fills["symbol"])
+
+    data = MarketData(frames)
+    index = data.frames["FAST"].index
+    for position in (300, 420, 480):
+        problems = find_lookahead(
+            lambda: MomentumRotation(top_n=2, min_turnover=0.0, universe_size=4),
+            data, index[position], EngineConfig(**FREE),
+        )
+        assert problems == []
+
+
+def test_rsi2_buys_only_the_most_traded_stocks_when_given_a_universe_size():
+    frames = {
+        "BUSY": daily_frame(pullback_closes(), volume=5_000_000.0),
+        "QUIET": daily_frame(pullback_closes(dip=(0.95, 0.90, 0.85)), volume=1_000.0),
+    }
+    both = backtest(frames, Rsi2Pullback())
+    assert set(both.trades["symbol"]) == {"BUSY", "QUIET"}
+    limited = backtest(frames, Rsi2Pullback(universe_size=1))
+    assert set(limited.trades["symbol"]) == {"BUSY"}
+    data = MarketData(frames)
+    index = data.frames["BUSY"].index
+    for position in (230, 231, 233):
+        assert find_lookahead(
+            lambda: Rsi2Pullback(universe_size=1), data, index[position], EngineConfig(**FREE)
+        ) == []

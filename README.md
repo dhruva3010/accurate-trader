@@ -45,6 +45,9 @@ at costs --value 100000
 
 # Run a backtest on stored candles and save the trades
 at backtest --strategy sma-cross --symbols RELIANCE,TCS --interval 1d --out runs/demo
+
+# See what cleaning changes in the stored daily candles, and the big falls it leaves alone
+at check-data
 ```
 
 ## Strategies
@@ -71,6 +74,15 @@ at evaluate --strategy momentum --symbols-file universes/nifty200.txt --interval
 at evaluate --strategy orb --symbols-file universes/nifty100.txt --interval 1m \
     --split 2025-01-01 --vary top_n=3,5,10 --out runs/orb
 ```
+
+To test on a stock list that could have been known at the time, give the strategy every stock you have candles for and let it pick the most traded ones date by date:
+
+```bash
+at evaluate --strategy momentum --symbols-file universes/all.txt --interval 1d \
+    --split 2019-01-01 --benchmark NIFTYBEES --param universe_size=200 --out runs/momentum
+```
+
+`momentum` and `rsi2` accept `universe_size`. On each date it keeps the N stocks with the highest traded value over the previous six months.
 
 - **PASS** means it made money out of sample at stressed slippage, after all costs.
 - **FAIL** means it lost money there.
@@ -102,7 +114,8 @@ Upstox serves daily candles from January 2000 and minute candles from January 20
 - An order placed on one bar can first fill on the next bar. Market orders fill at that bar's open. Stop and limit orders fill when a later bar trades through their price, or at the open if the bar gaps past it.
 - When one bar touches both a stop loss and a profit target, the stop is assumed to come first. When an entry fills inside a bar that also touches its stop loss, the trade is counted as stopped out.
 - Every fill pays Upstox's published charges (brokerage, STT, exchange charge, SEBI fee, stamp duty, DP charge, GST) and slippage of 5 basis points per side by default. See `src/accurate_trader/costs.py`.
-- Intraday positions are closed at 15:15. Delivery positions cannot be sold short.
+- Intraday positions are closed at 15:15, or at 15:10 from 3 August to 4 December 2026, when normal trading in F&O stocks ended at 15:15. Delivery positions cannot be sold short.
+- Daily candles are cleaned when they are loaded (the stored files are not changed): rows with a zero price are dropped, and history before a long gap, an impossible one-day rise or coarsely rounded prices is dropped as if the stock had listed later. Five confirmed demergers are adjusted out. A one-day fall is never removed, because real crashes happen. `--raw` turns cleaning off.
 - Exits at a bar's open are processed before entries, so a sale can fund a purchase on the same bar.
 - `find_lookahead` runs a strategy on full and on truncated data and reports any order that differs, which catches strategies that read the future. All five strategies pass it in the tests.
 - Results with fewer than 100 trades are marked inconclusive.
@@ -146,15 +159,15 @@ tests/          run with `pytest`
 
 Found when the Upstox adapter was first run against the live API on 2 December 2026:
 
-- Splits and bonuses are adjusted in Upstox candles. Demergers are not. Five were seen in the NIFTY 200 history (ADANIENT 2015, CGPOWER 2016, SIEMENS 2025, TMPV 2025, VEDL 2026), and each shows up as a one-day fall of 40% or more that a real holder did not suffer.
-- Some history is wrong: rows dated before a stock was listed (360ONE, SBICARD, MAZDOCK), prices of zero (VEDL in 2005, MAZDOCK in 2018), and old prices rounded so hard after adjustment that returns are meaningless (BAJFINANCE before mid-2010). None of this is cleaned yet.
+- Splits and bonuses are adjusted in Upstox candles. Demergers are not. Five were seen in the NIFTY 200 history (ADANIENT 2015, CGPOWER 2016, SIEMENS 2025, TMPV 2025, VEDL 2026) and are now adjusted when candles are loaded. Demergers in other stocks are not, and each counts as a loss the holder did not really suffer. `at check-data` lists every one-day fall beyond 40% so they can be checked.
+- Some history is wrong: rows dated before a stock was listed (360ONE, SBICARD, MAZDOCK), prices of zero (VEDL in 2005, MAZDOCK in 2018), and old prices rounded so hard after adjustment that returns are meaningless (BAJFINANCE before mid-2010). Cleaning drops these, using rules that have only been checked against the NIFTY 200.
 - Daily candles are not always stamped at midnight by Upstox. The adapter now moves them to midnight and keeps one row per day. Daily files downloaded before that fix must be deleted and downloaded again.
-- From 3 August to 4 December 2026 normal trading in F&O stocks ended at 15:15 and a closing auction followed, so minute bars from 15:15 on have no volume in that period. The backtester squares off intraday positions at 15:15, which is slightly too late there. From 7 December 2026 normal trading runs to 15:30 again.
+- From 3 August to 4 December 2026 normal trading in F&O stocks ended at 15:15 and a closing auction followed, so minute bars from 15:15 on have no volume in that period. The backtester squares off at 15:10 on those days. From 7 December 2026 normal trading runs to 15:30 again. The dates come from news coverage of the SEBI circulars, not from the circulars themselves.
 - The latest day's candles can arrive late. Download the morning after.
 
 Still open from before:
 
-- Symbol lists are today's index members. Dropped and delisted stocks are missing, which flatters past results.
+- The symbol lists under `universes/` are today's index members, which flatters past results. `universe_size` avoids that by ranking stocks by traded value on each date, but it has not been run on real data yet, and stocks that have since been delisted are missing from Upstox either way.
 - ETF charges differ slightly from stock charges and are not modelled separately yet.
 - The intraday strategies assume intraday short selling is allowed for every symbol, which is not true of every stock on every day.
 - The intraday strategies (`orb`, `vwap-trend`) have not been run on real data.
