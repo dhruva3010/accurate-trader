@@ -32,10 +32,33 @@ def max_drawdown(equity: pd.Series) -> float:
     return float(((peaks - equity) / peaks).max())
 
 
-def compute_metrics(result: "BacktestResult") -> dict:
+def compute_metrics(
+    result: "BacktestResult",
+    start: pd.Timestamp | None = None,
+    end: pd.Timestamp | None = None,
+) -> dict:
+    """Metrics for the whole backtest, or for the part from ``start`` up to ``end``.
+
+    A part starts from the account value just before it, and counts the
+    trades that were entered inside it.
+    """
+    equity, exposure = result.equity, result.exposure
+    trades, fills, rejections = result.trades, result.fills, result.rejections
     capital = result.config.capital
-    daily = daily_equity(result.equity)
-    trades = result.trades
+    if start is not None:
+        before = equity[equity.index < start]
+        capital = float(before.iloc[-1]) if len(before) else capital
+        equity, exposure = equity[equity.index >= start], exposure[exposure.index >= start]
+        trades = trades[trades["entry_ts"] >= start]
+        fills = fills[fills["ts"] >= start]
+        rejections = rejections[rejections["ts"] >= start]
+    if end is not None:
+        equity, exposure = equity[equity.index < end], exposure[exposure.index < end]
+        trades = trades[trades["entry_ts"] < end]
+        fills = fills[fills["ts"] < end]
+        rejections = rejections[rejections["ts"] < end]
+
+    daily = daily_equity(equity)
     out: dict = {"start_capital": capital}
 
     if daily.empty:
@@ -60,15 +83,15 @@ def compute_metrics(result: "BacktestResult") -> dict:
         float(returns.mean()) / volatility * math.sqrt(TRADING_DAYS) if volatility > 0 else 0.0
     )
     out["max_drawdown_pct"] = 100.0 * max_drawdown(
-        pd.concat([pd.Series([capital]), result.equity.reset_index(drop=True)], ignore_index=True)
+        pd.concat([pd.Series([capital]), equity.reset_index(drop=True)], ignore_index=True)
     )
-    out["time_in_market_pct"] = 100.0 * float((result.exposure > 0).mean())
+    out["time_in_market_pct"] = 100.0 * float((exposure > 0).mean())
 
     n = len(trades)
     out["trades"] = n
     out["enough_trades"] = n >= MIN_TRADES
-    out["total_costs"] = float(result.fills["charges"].sum()) if len(result.fills) else 0.0
-    out["rejected_orders"] = len(result.rejections)
+    out["total_costs"] = float(fills["charges"].sum()) if len(fills) else 0.0
+    out["rejected_orders"] = len(rejections)
     if n == 0:
         return out
 

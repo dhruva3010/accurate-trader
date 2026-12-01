@@ -9,8 +9,8 @@ Release 1 covers backtesting and paper trading only. It places no live orders.
 | Step | What | State |
 | --- | --- | --- |
 | 1 | Strategy research and shortlist | Done |
-| 2 | Data layer and backtest engine | Done (this code) |
-| 3 | Shortlisted strategies and backtest report | Next |
+| 2 | Data layer and backtest engine | Done |
+| 3 | Shortlisted strategies and the evaluation command | Code done. Not yet run on real data |
 | 4 | Paper trading on the live Upstox feed | Later |
 | 5 | News agent | Later |
 
@@ -47,7 +47,38 @@ at costs --value 100000
 at backtest --strategy sma-cross --symbols RELIANCE,TCS --interval 1d --out runs/demo
 ```
 
-`sma-cross` is a demonstration strategy that exists to exercise the engine. It is not one of the shortlisted strategies and nothing suggests it is profitable.
+## Strategies
+
+| Name | Type | Candles | Rule in one line |
+| --- | --- | --- | --- |
+| `orb` | Intraday | 1m | Trade the breakout of the first 5 minutes, only in the stocks with the highest opening relative volume |
+| `vwap-trend` | Intraday | 5m | Long above the session VWAP, short below, flat overnight |
+| `momentum` | Delivery | 1d | Hold the top stocks by volatility-adjusted 6 and 12 month return, rebalanced monthly |
+| `rsi2` | Delivery | 1d | Buy a sharp dip in an uptrend, sell when it recovers above its 5-day average |
+| `index-trend` | Delivery | 1d | Hold an index ETF while the index is above its 200-day average |
+| `sma-cross` | Delivery | 1d | Demonstration only. It exercises the engine and is not a shortlisted strategy |
+
+Each strategy file under `src/accurate_trader/strategies/` states its rules and the paper they come from. Settings can be changed with `--param`, for example `--param top_n=10`.
+
+## Judging a strategy
+
+`at evaluate` runs a strategy over all the data at normal and at stressed slippage, then splits the result at a date. The part before the date is in sample and may be used for tuning. The part from the date on is out of sample and decides the verdict.
+
+```bash
+at evaluate --strategy momentum --symbols-file universes/nifty200.txt --interval 1d \
+    --split 2019-01-01 --benchmark NIFTYBEES --vary top_n=10,20,30 --out runs/momentum
+
+at evaluate --strategy orb --symbols-file universes/nifty100.txt --interval 1m \
+    --split 2025-01-01 --vary top_n=3,5,10 --out runs/orb
+```
+
+- **PASS** means it made money out of sample at stressed slippage, after all costs.
+- **FAIL** means it lost money there.
+- **INCONCLUSIVE** means it made fewer than 100 trades out of sample.
+
+A pass means the strategy survived this test. It does not mean it will make money.
+
+Symbol list files are plain text with one trading symbol per line. They are not included yet, so create `universes/nifty100.txt` and similar from the current index constituents.
 
 ## Data limits
 
@@ -60,7 +91,8 @@ Upstox serves daily candles from January 2000 and minute candles from January 20
 - When one bar touches both a stop loss and a profit target, the stop is assumed to come first. When an entry fills inside a bar that also touches its stop loss, the trade is counted as stopped out.
 - Every fill pays Upstox's published charges (brokerage, STT, exchange charge, SEBI fee, stamp duty, DP charge, GST) and slippage of 5 basis points per side by default. See `src/accurate_trader/costs.py`.
 - Intraday positions are closed at 15:15. Delivery positions cannot be sold short.
-- `find_lookahead` runs a strategy on full and on truncated data and reports any order that differs, which catches strategies that read the future.
+- Exits at a bar's open are processed before entries, so a sale can fund a purchase on the same bar.
+- `find_lookahead` runs a strategy on full and on truncated data and reports any order that differs, which catches strategies that read the future. All five strategies pass it in the tests.
 - Results with fewer than 100 trades are marked inconclusive.
 
 ## Writing a strategy
@@ -91,7 +123,8 @@ src/accurate_trader/
   brokers/      broker interface and the Upstox adapter (Groww and others plug in here)
   data/         local Parquet candle store and incremental download
   backtest/     engine, metrics and the lookahead check
-  strategies/   strategy interface and strategies
+  strategies/   strategy interface, indicators and the strategies
+  evaluate.py   in-sample and out-of-sample evaluation and its report
   costs.py      charges and slippage
   cli.py        the `at` command
 tests/          run with `pytest`
@@ -102,3 +135,6 @@ tests/          run with `pytest`
 - The Upstox adapter is tested against the documented response format with recorded-style responses. It has not yet been run against the live API.
 - Candles are used as Upstox returns them. Whether they are adjusted for splits and bonuses still has to be confirmed.
 - ETF charges differ slightly from stock charges and are not modelled separately yet.
+- No strategy has been run on real market data yet, so there are no real results. The tests use synthetic prices that only prove each rule behaves as written.
+- Index symbol lists are not included. Lists built from today's constituents leave out dropped and delisted stocks, which flatters past results.
+- The intraday strategies assume intraday short selling is allowed for every symbol, which is not true of every stock on every day.

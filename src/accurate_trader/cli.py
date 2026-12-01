@@ -17,6 +17,7 @@ from .brokers.upstox import UpstoxBroker
 from .config import Settings
 from .costs import CostModel, Product, SlippageModel
 from .data import CandleStore, download_candles
+from .evaluate import evaluate, to_markdown
 from .models import Interval
 from .strategies import REGISTRY
 
@@ -34,6 +35,51 @@ def _symbols(args: argparse.Namespace) -> list[str]:
     if not symbols:
         raise SystemExit("Give --symbols RELIANCE,TCS or --symbols-file path/to/list.txt")
     return list(dict.fromkeys(symbols))
+
+
+def _value(text: str):
+    """Turn a command-line value into a number, a true/false, nothing, or leave it as text."""
+    lowered = text.strip().lower()
+    if lowered in ("true", "false"):
+        return lowered == "true"
+    if lowered in ("none", "null", ""):
+        return None
+    for cast in (int, float):
+        try:
+            return cast(text)
+        except ValueError:
+            pass
+    return text.strip()
+
+
+def _params(pairs: list[str] | None) -> dict:
+    out = {}
+    for pair in pairs or []:
+        key, sep, value = pair.partition("=")
+        if not sep:
+            raise SystemExit(f"--param needs key=value, got {pair!r}")
+        out[key.strip()] = _value(value)
+    return out
+
+
+def _load_frames(args: argparse.Namespace, store: CandleStore, interval: Interval) -> dict:
+    frames, missing = {}, []
+    for symbol in _symbols(args):
+        frame = store.read(symbol, interval, args.start, args.end)
+        if frame.empty:
+            missing.append(symbol)
+        else:
+            frames[symbol] = frame
+    if missing:
+        print(f"No stored {interval} candles for: {', '.join(missing)}. Run `at download` first.")
+    return frames
+
+
+def _strategy(args: argparse.Namespace):
+    try:
+        return REGISTRY[args.strategy](**_params(args.param))
+    except TypeError as exc:
+        raise SystemExit(f"Bad --param for {args.strategy}: {exc}")
 
 
 def _broker(settings: Settings) -> UpstoxBroker:
@@ -81,25 +127,16 @@ def cmd_costs(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def cmd_backtest(args: argparse.Namespace, settings: Settings) -> int:
-    interval = Interval.parse(args.interval)
-    store = CandleStore(settings.data_dir)
-    frames, missing = {}, []
-    for symbol in _symbols(args):
-        frame = store.read(symbol, interval, args.start, args.end)
-        if frame.empty:
-            missing.append(symbol)
-        else:
-            frames[symbol] = frame
-    if missing:
-        print(f"No stored {interval} candles for: {', '.join(missing)}. Run `at download` first.")
+    frames = _load_frames(args, CandleStore(settings.data_dir), Interval.parse(args.interval))
     if not frames:
         return 1
 
     config = EngineConfig(
         capital=args.capital or settings.capital,
         slippage=SlippageModel(bps=args.slippage_bps),
+        intraday_leverage=args.leverage,
     )
-    result = run_backtest(MarketData(frames), REGISTRY[args.strategy](), config)
+    result = run_backtest(MarketData(frames), _strategy(args), config)
     metrics = result.metrics()
     print(format_metrics(metrics))
 
@@ -112,6 +149,63 @@ def cmd_backtest(args: argparse.Namespace, settings: Settings) -> int:
         result.equity.to_csv(out / "equity.csv")
         (out / "metrics.json").write_text(json.dumps(metrics, indent=2, default=float))
         print(f"\nSaved trades, fills, equity and metrics to {out}/")
+    return 0
+
+
+def cmd_evaluate(args: argparse.Namespace, settings: Settings) -> int:
+    interval = Interval.parse(args.interval)
+    store = CandleStore(settings.data_dir)
+    frames = _load_frames(args, store, interval)
+    if not frames:
+        return 1
+
+    benchmark = None
+    if args.benchmark:
+        benchmark = store.read(args.benchmark.upper(), interval, args.start, args.end)
+        if benchmark.empty:
+            print(f"No stored {interval} candles for the benchmark {args.benchmark}.")
+            return 1
+
+    vary = {}
+    for item in args.vary or []:
+        key, _, values = item.partition("=")
+        vary[key.strip()] = [_value(v) for v in values.split(",") if v.strip()]
+
+    _strategy(args)  # fail early on a bad --param
+    config = EngineConfig(
+        capital=args.capital or settings.capital,
+        slippage=SlippageModel(bps=args.slippage_bps),
+        intraday_leverage=args.leverage,
+    )
+    try:
+        ev = evaluate(
+            REGISTRY[args.strategy],
+            frames,
+            args.split,
+            params=_params(args.param),
+            config=config,
+            stress_bps=args.stress_bps,
+            benchmark=benchmark,
+            benchmark_label=f"Buy and hold {args.benchmark.upper()}" if args.benchmark else "",
+            vary=vary,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        return 1
+    report = to_markdown(ev)
+    print(report)
+    if args.out:
+        out = Path(args.out)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "report.md").write_text(report)
+        (out / "evaluation.json").write_text(
+            json.dumps(
+                {"verdict": ev.verdict, "reasons": ev.reasons, "rows": ev.rows,
+                 "benchmark": ev.benchmark, "sensitivity": ev.sensitivity},
+                indent=2, default=float,
+            )
+        )
+        print(f"Saved report.md and evaluation.json to {out}/")
     return 0
 
 
@@ -144,14 +238,34 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--value", type=float, default=100_000, help="position value in rupees")
     p.set_defaults(func=cmd_costs)
 
+    def add_run(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--strategy", choices=sorted(REGISTRY), required=True)
+        add_symbols(p)
+        add_range(p, required=False)
+        p.add_argument("--param", action="append", metavar="KEY=VALUE",
+                       help="override a strategy setting, e.g. --param top_n=10 (repeatable)")
+        p.add_argument("--capital", type=float, help="starting capital in rupees (default from .env)")
+        p.add_argument("--slippage-bps", type=float, default=5.0, help="slippage per side in basis points")
+        p.add_argument("--leverage", type=float, default=1.0,
+                       help="intraday exposure allowed per rupee of equity (default 1, no leverage)")
+
     p = sub.add_parser("backtest", help="run a strategy on stored candles")
-    p.add_argument("--strategy", choices=sorted(REGISTRY), required=True)
-    add_symbols(p)
-    add_range(p, required=False)
-    p.add_argument("--capital", type=float, help="starting capital in rupees (default from .env)")
-    p.add_argument("--slippage-bps", type=float, default=5.0, help="slippage per side in basis points")
+    add_run(p)
     p.add_argument("--out", help="folder to save trades, fills, equity and metrics")
     p.set_defaults(func=cmd_backtest)
+
+    p = sub.add_parser(
+        "evaluate", help="judge a strategy on held-out data at normal and stressed slippage"
+    )
+    add_run(p)
+    p.add_argument("--split", type=date.fromisoformat, required=True,
+                   help="first out-of-sample date, YYYY-MM-DD")
+    p.add_argument("--stress-bps", type=float, default=10.0, help="stressed slippage per side")
+    p.add_argument("--benchmark", help="stored symbol to compare with, e.g. NIFTYBEES")
+    p.add_argument("--vary", action="append", metavar="KEY=V1,V2",
+                   help="also test these values of one setting (repeatable)")
+    p.add_argument("--out", help="folder to save report.md and evaluation.json")
+    p.set_defaults(func=cmd_evaluate)
     return parser
 
 
