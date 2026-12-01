@@ -85,7 +85,7 @@ at evaluate --strategy momentum --symbols-file universes/all.txt --interval 1d \
 `momentum` and `rsi2` accept `universe_size`. On each date it keeps the N stocks with the highest traded value over the previous six months.
 
 - **PASS** means it made money out of sample at stressed slippage, after all costs.
-- **FAIL** means it lost money there.
+- **FAIL** means it lost money there, or lost more than half its capital before the split, which leaves little to trade with afterwards.
 - **INCONCLUSIVE** means it made fewer than 100 trades out of sample.
 
 A pass means the strategy survived this test. It does not mean it will make money.
@@ -115,7 +115,7 @@ Upstox serves daily candles from January 2000 and minute candles from January 20
 - When one bar touches both a stop loss and a profit target, the stop is assumed to come first. When an entry fills inside a bar that also touches its stop loss, the trade is counted as stopped out.
 - Every fill pays Upstox's published charges (brokerage, STT, exchange charge, SEBI fee, stamp duty, DP charge, GST) and slippage of 5 basis points per side by default. See `src/accurate_trader/costs.py`.
 - Intraday positions are closed at 15:15, or at 15:10 from 3 August to 4 December 2026, when normal trading in F&O stocks ended at 15:15. Delivery positions cannot be sold short.
-- Daily candles are cleaned when they are loaded (the stored files are not changed): rows with a zero price are dropped, and history before a long gap, an impossible one-day rise or coarsely rounded prices is dropped as if the stock had listed later. Five confirmed demergers are adjusted out. A one-day fall is never removed, because real crashes happen. `--raw` turns cleaning off.
+- Daily candles are cleaned when they are loaded (the stored files are not changed): rows with a zero price are dropped, and history before a long gap, an impossible one-day rise or coarsely rounded prices is dropped as if the stock had listed later. Five confirmed demergers are adjusted out, using the close of the ex-date. A one-day fall is never removed, because real crashes happen. `--raw` turns cleaning off.
 - Exits at a bar's open are processed before entries, so a sale can fund a purchase on the same bar.
 - `find_lookahead` runs a strategy on full and on truncated data and reports any order that differs, which catches strategies that read the future. All five strategies pass it in the tests.
 - Results with fewer than 100 trades are marked inconclusive.

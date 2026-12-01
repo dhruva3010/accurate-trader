@@ -87,6 +87,33 @@ def test_too_few_trades_is_inconclusive_whatever_the_profit():
     assert "at least 100" in ev.reasons[0]
 
 
+class BurnsOut(Strategy):
+    """Holds a falling stock with everything it has, then stops before the split."""
+
+    name = "burns-out"
+
+    def __init__(self) -> None:
+        self.bar = 0
+
+    def on_bar(self, ctx: Context) -> None:
+        self.bar += 1
+        if self.bar > 250:
+            return
+        if ctx.position("X", Product.DELIVERY):
+            ctx.close("X", Product.DELIVERY)
+        else:
+            ctx.buy("X", int(0.95 * ctx.equity // ctx.last_close("X")), Product.DELIVERY)
+
+
+def test_losing_most_of_the_capital_before_the_split_fails_rather_than_being_inconclusive():
+    falling = daily_frame(100 * 0.99 ** np.arange(700))
+    ev = evaluate(BurnsOut, {"X": falling}, SPLIT, config=EngineConfig(capital=1_000_000))
+    out_of_sample = next(r for r in ev.rows if r["slippage"] == "stress" and r["period"] == "out of sample")
+    assert out_of_sample["trades"] == 0  # this alone used to read as "not enough data"
+    assert ev.verdict == "FAIL"
+    assert "of the starting capital in sample" in ev.reasons[0]
+
+
 def test_in_and_out_of_sample_parts_cover_the_whole_run_once():
     ev = evaluate(Churn, {"X": FLAT}, SPLIT)
     base = {r["period"]: r for r in ev.rows if r["slippage"] == "base"}

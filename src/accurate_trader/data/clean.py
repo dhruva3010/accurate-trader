@@ -44,9 +44,12 @@ UNCHANGED_WINDOW = 252
 BIG_FALL = 0.40
 
 #: Ex-dates of demergers confirmed from public announcements. Prices before
-#: each date are scaled by (open on the ex-date / previous close), so the fall
-#: caused by the demerger disappears. The market's own move that morning is
-#: absorbed into the factor, which is a small error on one day.
+#: each date are scaled by (close on the ex-date / previous close), so the fall
+#: caused by the demerger disappears, and the ex-date candle is flattened to
+#: its close. The close is used because the new price is only discovered
+#: during that day: ADANIENT opened its ex-date at 573 against a previous close
+#: of 637 and closed at 110. The cost is that the stock's own move on the
+#: ex-date is treated as zero, a small error on one day.
 DEMERGERS: dict[str, tuple[date, ...]] = {
     "ADANIENT": (date(2015, 6, 3),),   # ports, power and transmission businesses
     "CGPOWER": (date(2016, 3, 15),),   # consumer products business
@@ -64,12 +67,14 @@ def _adjust_demergers(symbol: str, frame: pd.DataFrame, notes: list[str]) -> pd.
         if not before.any() or not on_day.any():
             continue
         previous_close = float(frame.loc[before, "close"].iloc[-1])
-        factor = float(frame.loc[on_day, "open"].iloc[0]) / previous_close
+        ex_close = float(frame.loc[on_day, "close"].iloc[0])
+        factor = ex_close / previous_close
         if not 0.0 < factor < 1.0:
             continue
         frame = frame.copy()
         frame.loc[before, PRICE_COLUMNS] *= factor
         frame.loc[before, "volume"] /= factor
+        frame.loc[on_day, PRICE_COLUMNS] = ex_close
         notes.append(
             f"scaled prices before {ex_date} by {factor:.4f} for the demerger on that date"
         )
