@@ -50,12 +50,22 @@ def test_rows_from_before_a_long_gap_are_dropped():
     assert "gap of" in notes[0] and "dropped 20 rows before 2019-09-19" in notes[0]
 
 
-def test_history_before_an_impossible_one_day_rise_is_dropped():
+def test_history_before_an_impossible_jump_is_dropped():
     closes = np.concatenate([wavy(30, 16.0), wavy(30, 32.0)])
     cleaned, notes = clean_daily("NMDC", daily(closes))
     assert len(cleaned) == 30
     assert cleaned["close"].min() > 30
-    assert "one-day rise" in notes[0]
+    assert "no overlap between the two days" in notes[0]
+
+
+def test_a_real_surge_that_overlaps_the_previous_day_is_left_alone():
+    # YESBANK on 2020-03-17: opened near the previous close and ran up 58% during the day.
+    frame = daily(np.concatenate([wavy(30, 37.0), wavy(30, 58.0)]))
+    day = frame.index[30]
+    frame.loc[day, ["open", "low", "high", "close"]] = [40.4, 39.0, 64.0, 58.65]
+    cleaned, notes = clean_daily("YESBANK", frame)
+    assert notes == []
+    pd.testing.assert_frame_equal(cleaned, frame)
 
 
 def test_coarsely_rounded_early_prices_are_dropped():

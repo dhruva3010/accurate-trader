@@ -8,8 +8,10 @@ The problems below were all seen in Upstox daily history on 2 December 2026:
 * Prices of zero (VEDL in 2005, MAZDOCK in 2018).
 * Rows dated years before a stock was listed (360ONE, SBICARD), followed by
   a long gap.
-* One-day rises of 50% or more that no exchange price band would allow,
+* Days that trade entirely more than 50% above the whole of the day before,
   which mark a broken adjustment (CGPOWER on 2015-01-01, NMDC on 2022-10-27).
+  A real surge is different: its low still overlaps the previous day's range.
+  YESBANK rose 58% on 2020-03-17 and is left alone, as is its crash before.
 * Old prices so small after adjustment that they move in a few coarse steps
   (BAJFINANCE before mid-2010 has ten distinct closes in two years).
 * Demergers, which Upstox does not adjust for. The stock falls by the value
@@ -35,7 +37,7 @@ PRICE_COLUMNS = ["open", "high", "low", "close"]
 
 #: A gap this long between two candles is treated as a fresh listing.
 MAX_GAP_DAYS = 120
-#: A one-day rise above this is treated as a data break, not a real move.
+#: A day whose low is this far above the previous day's high is a data break.
 MAX_DAILY_RISE = 0.50
 #: Share of unchanged closes over a year above which prices are too coarse to use.
 MAX_UNCHANGED_SHARE = 0.40
@@ -94,11 +96,12 @@ def _last_break(frame: pd.DataFrame) -> tuple[int, str]:
         keep_from = int(wide[-1]) + 1
         reason = f"a gap of {int(gaps[wide[-1]])} days"
 
-    rises = np.flatnonzero(close[1:] / close[:-1] - 1.0 > MAX_DAILY_RISE)
-    if len(rises) and int(rises[-1]) + 1 > keep_from:
-        i = int(rises[-1])
+    low, high = frame["low"].to_numpy(), frame["high"].to_numpy()
+    jumps = np.flatnonzero(low[1:] > (1.0 + MAX_DAILY_RISE) * high[:-1])
+    if len(jumps) and int(jumps[-1]) + 1 > keep_from:
+        i = int(jumps[-1])
         keep_from = i + 1
-        reason = f"a one-day rise of {100 * (close[i + 1] / close[i] - 1):.0f}%"
+        reason = f"a jump of {100 * (close[i + 1] / close[i] - 1):.0f}% with no overlap between the two days"
 
     unchanged = pd.Series(np.diff(close) == 0.0)
     share = unchanged.rolling(UNCHANGED_WINDOW, min_periods=UNCHANGED_WINDOW // 2).mean()
