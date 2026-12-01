@@ -68,7 +68,7 @@ def _read(store: CandleStore, symbol: str, interval: Interval, args: argparse.Na
     Daily candles are cleaned over their whole history first, then cut to the
     requested dates, so the result does not depend on the dates asked for.
     """
-    if interval.is_intraday or getattr(args, "raw", False):
+    if interval.unit != "days" or getattr(args, "raw", False):
         return store.read(symbol, interval, args.start, args.end), []
     frame, notes = clean_daily(symbol, store.read(symbol, interval))
     if args.start is not None:
