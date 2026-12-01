@@ -4,8 +4,8 @@
 !.env.example
 
 # Local market data and backtest output
-data/
-runs/
+/data/
+/runs/
 
 # Python
 __pycache__/
