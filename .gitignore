@@ -1,0 +1,19 @@
+# Secrets: never commit API keys or tokens
+.env
+.env.*
+!.env.example
+
+# Local market data and backtest output
+data/
+runs/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+.DS_Store
