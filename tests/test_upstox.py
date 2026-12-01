@@ -146,6 +146,39 @@ def test_multiple_windows_are_joined_without_duplicates():
     assert len(frame) == 2
 
 
+def test_daily_candles_are_stamped_at_midnight_with_one_row_per_day():
+    # Shapes copied from the live API: ABB around 2015-12-31 and TECHM in 2006.
+    body = candle_body(
+        ["2016-01-04T09:15:00+05:30", 872.6, 880.3, 867.9, 875.85, 73089, 0],
+        ["2016-01-01T09:16:00+05:30", 874.75, 879.65, 868.7, 872.95, 21132, 0],
+        ["2015-12-31T09:15:00+05:30", 872.8, 879.25, 868.7, 871.45, 27557, 0],
+        ["2015-12-31T00:00:00+05:30", 872.8, 879.25, 868.7, 871.45, 27557, 0],
+        ["2015-12-30T00:00:00+05:30", 875.9, 877.7, 867.9, 870.55, 21509, 0],
+        ["2015-12-29T12:00:00+05:30", 879.65, 880.4, 869.35, 873.05, 58867, 0],
+    )
+    session = FakeSession([FakeResponse(body=body)])
+    frame = broker(session).historical_candles(
+        RELIANCE, Interval.parse("1d"), date(2015, 12, 29), date(2016, 1, 4)
+    )
+    assert [ts.isoformat() for ts in frame.index] == [
+        "2015-12-29T00:00:00+05:30",
+        "2015-12-30T00:00:00+05:30",
+        "2015-12-31T00:00:00+05:30",
+        "2016-01-01T00:00:00+05:30",
+        "2016-01-04T00:00:00+05:30",
+    ]
+    assert frame["close"].tolist() == [873.05, 870.55, 871.45, 872.95, 875.85]
+
+
+def test_intraday_candles_keep_their_time_of_day():
+    body = candle_body(["2025-01-02T09:15:00+05:30", 100, 102, 99, 101, 900, 0])
+    session = FakeSession([FakeResponse(body=body)])
+    frame = broker(session).historical_candles(
+        RELIANCE, Interval.parse("1m"), date(2025, 1, 2), date(2025, 1, 2)
+    )
+    assert frame.index[0].isoformat() == "2025-01-02T09:15:00+05:30"
+
+
 def test_requests_before_available_history_are_clipped():
     session = FakeSession([FakeResponse(body=candle_body())])
     broker(session).historical_candles(
