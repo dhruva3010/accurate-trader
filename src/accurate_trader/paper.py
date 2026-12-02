@@ -98,7 +98,7 @@ class StepResult:
     next_orders: pd.DataFrame  # orders waiting for the next session's open
     fills: pd.DataFrame
     new_orders: int  # orders written to the journal by this step
-    differences: list[str] = field(default_factory=list)  # journal against replay
+    differences: list[str] = field(default_factory=list)  # problems a person should look at
     watch: list[str] = field(default_factory=list)
     status: str = ""
 
@@ -202,6 +202,16 @@ def step(
         closes = benchmark["close"][(benchmark.index >= opening) & (benchmark.index <= day)]
         if len(closes):
             bench = 100.0 * (float(closes.iloc[-1]) / float(closes.iloc[0]) - 1.0)
+
+    # A held or ordered symbol with no candle on the newest day is priced at an old
+    # close, and its order cannot fill. It may be suspended, or its data may have stopped.
+    for symbol in sorted(set(positions["symbol"]) | set(pending["symbol"])):
+        last = frames[symbol].index[-1]
+        if last < day:
+            differences.append(
+                f"{symbol} is held or on order but has no candle after {last.date().isoformat()}. "
+                "Check whether it is suspended or its data has stopped."
+            )
 
     new_watch = sorted(set(most_traded(frames, day, WATCH_SIZE)) | set(positions["symbol"]))
     result = StepResult(
@@ -433,7 +443,9 @@ def _status(r: StepResult) -> str:
             )
 
     lines += ["", "## Checks", ""]
-    lines += [f"- {d}" for d in r.differences] or ["- Every published order still matches the replay."]
+    lines += [f"- {d}" for d in r.differences] or [
+        "- Every published order still matches the replay, and every holding has a current candle."
+    ]
     return "\n".join(lines) + "\n"
 
 
