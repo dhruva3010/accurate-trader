@@ -6,7 +6,7 @@ import argparse
 import json
 import logging
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -19,7 +19,13 @@ from .costs import CostModel, Product, SlippageModel
 from .data import CandleStore, big_falls, clean_daily, download_candles
 from .evaluate import evaluate, to_markdown
 from .models import MARKET_TZ, Interval
+from .paper import Account, step as paper_step
 from .strategies import REGISTRY
+
+
+def _today() -> date:
+    """Today's date in India, whatever time zone this computer is set to."""
+    return pd.Timestamp.now(tz=MARKET_TZ).date()
 
 
 def _symbols(args: argparse.Namespace) -> list[str]:
@@ -258,6 +264,94 @@ def cmd_check_data(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+#: Daily history loaded before a paper account's opening date. Every indicator
+#: in the shortlisted strategies needs less than two years.
+PAPER_HISTORY = timedelta(days=3 * 366)
+DAY, MINUTE = Interval.parse("1d"), Interval.parse("1m")
+
+
+def cmd_paper_start(args: argparse.Namespace, settings: Settings) -> int:
+    folder = Path(args.dir)
+    account = Account(
+        name=args.name or folder.name,
+        strategy=args.strategy,
+        params=_params(args.param),
+        symbols=_symbols(args),
+        capital=args.capital or settings.capital,
+        slippage_bps=args.slippage_bps,
+        trade_from=args.opening,
+        benchmark=args.benchmark.upper() if args.benchmark else None,
+        created_at=pd.Timestamp.now(tz=MARKET_TZ).isoformat(timespec="seconds"),
+    )
+    try:
+        REGISTRY[account.strategy](**account.params)
+    except TypeError as exc:
+        raise SystemExit(f"Bad --param for {account.strategy}: {exc}")
+    try:
+        account.save(folder)
+    except FileExistsError as exc:
+        raise SystemExit(str(exc))
+    print(f"Opened paper account {account.name!r} in {folder}/ with {len(account.symbols)} symbols, "
+          f"₹{account.capital:,.0f}, from {account.trade_from}. No order is sent to any broker.\n"
+          f"Run `at paper-step --dir {folder} --update all` to bring it up to date.")
+    return 0
+
+
+def cmd_paper_step(args: argparse.Namespace, settings: Settings) -> int:
+    folder = Path(args.dir)
+    try:
+        account = Account.load(folder)
+    except FileNotFoundError as exc:
+        raise SystemExit(str(exc))
+    store = CandleStore(settings.data_dir)
+    history_from = account.trade_from - PAPER_HISTORY
+    extra = [account.benchmark] if account.benchmark else []
+    progress = (lambda symbol, message: print(f"{symbol:<14}{message}")) if args.verbose else None
+
+    broker = _broker(settings) if args.update else None
+    if args.update:
+        watch = folder / "watch.txt"
+        symbols = account.symbols
+        if args.update == "watch" and watch.exists():
+            symbols = watch.read_text(encoding="utf-8").split()
+        result = download_candles(
+            broker, store, list(dict.fromkeys(symbols + extra)), DAY,
+            history_from, _today(), progress=progress,
+        )
+        print(f"Daily candles: {len(result.saved)} symbols updated, {len(result.failed)} failed, "
+              f"{len(result.readjusted)} had their history replaced after a split or bonus.")
+        for symbol, reason in list(result.failed.items())[:10]:
+            print(f"  {symbol}: {reason}")
+
+    def read(symbol: str) -> pd.DataFrame:
+        frame, _ = clean_daily(symbol, store.read(symbol, DAY))
+        return frame[frame.index >= pd.Timestamp(history_from, tz=MARKET_TZ)]
+
+    frames = {s: f for s in account.symbols if not (f := read(s)).empty}
+    if not frames:
+        print("No daily candles stored for this account's symbols. Run with `--update all`.")
+        return 1
+    benchmark = read(account.benchmark) if account.benchmark else None
+
+    def minutes(symbol: str, day: date) -> pd.DataFrame:
+        return store.read(symbol, MINUTE, day, day)
+
+    result = paper_step(folder, frames, benchmark=benchmark, minute_reader=minutes)
+    todo = result.unmeasured_fills
+    if args.update and not todo.empty:
+        # 1-minute candles for a fill day let its slippage be measured.
+        for day, group in todo.groupby("date"):
+            when = date.fromisoformat(day)
+            download_candles(broker, store, sorted(set(group["symbol"])), MINUTE,
+                             when, when, progress=progress)
+        result = paper_step(folder, frames, benchmark=benchmark, minute_reader=minutes)
+
+    print(result.status)
+    print(f"Files are in {folder}/ (status.md, next-orders.csv, positions.csv, fills.csv, "
+          "equity.csv, and orders.csv, the journal).")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="at", description="Accurate Trader")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -270,7 +364,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--interval", default="1d", help="candle size: 1m, 5m, 15m, 1h, 1d (default 1d)")
         p.add_argument("--start", type=date.fromisoformat, required=required, help="YYYY-MM-DD")
         p.add_argument(
-            "--end", type=date.fromisoformat, default=date.today() if required else None,
+            "--end", type=date.fromisoformat, default=_today() if required else None,
             help="YYYY-MM-DD (default: today for downloads, all stored data for backtests)",
         )
 
@@ -321,6 +415,28 @@ def build_parser() -> argparse.ArgumentParser:
                    help="also test these values of one setting (repeatable)")
     p.add_argument("--out", help="folder to save report.md and evaluation.json")
     p.set_defaults(func=cmd_evaluate)
+
+    p = sub.add_parser("paper-start", help="open a paper account (no real orders, ever)")
+    p.add_argument("--dir", required=True, help="folder for the account, e.g. paper/momentum")
+    p.add_argument("--name", help="name shown in reports (default: the folder name)")
+    p.add_argument("--strategy", choices=sorted(REGISTRY), required=True)
+    add_symbols(p)
+    p.add_argument("--param", action="append", metavar="KEY=VALUE",
+                   help="strategy setting, fixed for the life of the account (repeatable)")
+    p.add_argument("--capital", type=float, help="starting capital in rupees (default from .env)")
+    p.add_argument("--slippage-bps", type=float, default=5.0, help="assumed slippage per side")
+    p.add_argument("--from", dest="opening", type=date.fromisoformat, default=_today(),
+                   help="first day the account exists, YYYY-MM-DD (default: today)")
+    p.add_argument("--benchmark", help="symbol to compare with, e.g. NIFTYBEES")
+    p.set_defaults(func=cmd_paper_start)
+
+    p = sub.add_parser("paper-step", help="bring a paper account up to date and show its orders")
+    p.add_argument("--dir", required=True, help="the account's folder")
+    p.add_argument("--update", choices=["watch", "all"],
+                   help="download daily candles first: for the most traded symbols and the "
+                        "holdings (watch), or for every symbol of the account (all)")
+    p.add_argument("--verbose", action="store_true", help="print one line per downloaded symbol")
+    p.set_defaults(func=cmd_paper_step)
     return parser
 
 

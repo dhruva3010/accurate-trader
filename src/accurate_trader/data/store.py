@@ -36,10 +36,17 @@ class CandleStore:
             frame = frame[frame.index < pd.Timestamp(end, tz=MARKET_TZ) + pd.Timedelta(days=1)]
         return frame
 
-    def write(self, symbol: str, interval: Interval, candles: pd.DataFrame) -> int:
-        """Merge ``candles`` into what is stored. New rows win on a clash. Returns total rows."""
+    def write(
+        self, symbol: str, interval: Interval, candles: pd.DataFrame, replace: bool = False
+    ) -> int:
+        """Merge ``candles`` into what is stored. New rows win on a clash. Returns total rows.
+
+        With ``replace`` the stored candles are discarded first.
+        """
         path = self.path(symbol, interval)
-        merged = normalise_candles(pd.concat([self.read(symbol, interval), normalise_candles(candles)]))
+        merged = normalise_candles(candles)
+        if not replace:
+            merged = normalise_candles(pd.concat([self.read(symbol, interval), merged]))
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".parquet.tmp")
         merged.to_parquet(tmp)

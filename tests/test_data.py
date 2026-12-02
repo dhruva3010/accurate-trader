@@ -68,10 +68,13 @@ def test_missing_ranges():
 
 
 class FakeBroker(Broker):
+    """Serves one candle per calendar day. The close is the day of the year times ``scale``."""
+
     name = "fake"
 
     def __init__(self):
         self.requests = []
+        self.scale = 1.0
 
     def instruments(self):
         return [Instrument("TCS", "K|TCS", "NSE_EQ"), Instrument("BAD", "K|BAD", "NSE_EQ")]
@@ -81,7 +84,9 @@ class FakeBroker(Broker):
         if instrument.symbol == "BAD":
             raise BrokerError("boom")
         days = pd.date_range(start, end, freq="D")
-        return daily(start.isoformat(), list(range(len(days)))) if len(days) else empty_candles()
+        if not len(days):
+            return empty_candles()
+        return daily(start.isoformat(), [d.dayofyear * self.scale for d in days])
 
 
 def test_download_is_incremental_and_survives_one_bad_symbol(tmp_path):
@@ -92,6 +97,36 @@ def test_download_is_incremental_and_survives_one_bad_symbol(tmp_path):
 
     broker.requests.clear()
     second = download_candles(broker, store, ["TCS"], DAY, date(2025, 1, 1), date(2025, 1, 8))
-    # Only the tail is fetched, starting from the last stored day.
-    assert broker.requests == [("TCS", date(2025, 1, 5), date(2025, 1, 8))]
+    # Only the tail is fetched. It starts one stored day early, to compare that day's close.
+    assert broker.requests == [("TCS", date(2025, 1, 4), date(2025, 1, 8))]
     assert second.saved == {"TCS": 8}
+    assert second.readjusted == []
+
+
+def test_history_is_replaced_when_the_broker_has_readjusted_it(tmp_path):
+    # After a 1:2 split the broker halves every past price. An update that only
+    # added new days would leave a false 50% fall in the stored candles.
+    store, broker = CandleStore(tmp_path, "fake"), FakeBroker()
+    download_candles(broker, store, ["TCS"], DAY, date(2025, 1, 1), date(2025, 1, 5))
+    broker.scale = 0.5
+    broker.requests.clear()
+
+    result = download_candles(broker, store, ["TCS"], DAY, date(2025, 1, 1), date(2025, 1, 8))
+
+    assert result.readjusted == ["TCS"]
+    assert broker.requests == [
+        ("TCS", date(2025, 1, 4), date(2025, 1, 8)),
+        ("TCS", date(2025, 1, 1), date(2025, 1, 8)),
+    ]
+    assert store.read("TCS", DAY)["close"].tolist() == [0.5 * d for d in range(1, 9)]
+
+
+def test_intraday_updates_do_not_compare_closes(tmp_path):
+    store, broker = CandleStore(tmp_path, "fake"), FakeBroker()
+    minute = Interval.parse("1m")
+    download_candles(broker, store, ["TCS"], minute, date(2025, 1, 1), date(2025, 1, 5))
+    broker.scale = 0.5
+    broker.requests.clear()
+    result = download_candles(broker, store, ["TCS"], minute, date(2025, 1, 1), date(2025, 1, 8))
+    assert broker.requests == [("TCS", date(2025, 1, 5), date(2025, 1, 8))]
+    assert result.readjusted == []

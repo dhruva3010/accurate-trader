@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 
 from ..costs import CostModel, Product, Side, SlippageModel
+from ..models import MARKET_TZ
 from .market import Bars, MarketData, day_number, time_of_day_ns, to_timestamp
 
 if TYPE_CHECKING:
@@ -113,6 +114,9 @@ class EngineConfig:
     allow_intraday_short: bool = True
     #: Close whatever is still open on the last bar so every trade is counted.
     close_at_end: bool = True
+    #: The first day the account exists. Earlier bars are only history that the
+    #: strategy can read, so indicators are warm on the first day of trading.
+    trade_from: date | None = None
 
 
 @dataclass
@@ -124,6 +128,8 @@ class BacktestResult:
     fills: pd.DataFrame  # one row per executed order
     orders: pd.DataFrame  # every order placed, filled or not
     rejections: pd.DataFrame  # orders the engine refused, with the reason
+    #: What is still held after the last bar. Empty unless ``close_at_end`` is off.
+    positions: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=POSITION_COLUMNS))
 
     def metrics(self, start: pd.Timestamp | None = None, end: pd.Timestamp | None = None) -> dict:
         """Metrics for the whole run, or for the part from ``start`` up to ``end``."""
@@ -244,6 +250,9 @@ class Backtester:
 
     def run(self) -> BacktestResult:
         timeline = self.data.timeline
+        if self.config.trade_from is not None:
+            opening = pd.Timestamp(self.config.trade_from, tz=MARKET_TZ).value
+            timeline = timeline[np.searchsorted(timeline, opening):]
         equity = np.empty(len(timeline))
         exposure = np.empty(len(timeline))
         ctx = Context(self)
@@ -296,6 +305,7 @@ class Backtester:
             fills=pd.DataFrame(self._fills, columns=FILL_COLUMNS),
             orders=self._orders_frame(),
             rejections=pd.DataFrame(self._rejections, columns=REJECTION_COLUMNS),
+            positions=self._positions_frame(),
         )
 
     def equity(self) -> float:
@@ -729,6 +739,23 @@ class Backtester:
         ]
         return pd.DataFrame(rows, columns=ORDER_COLUMNS)
 
+    def _positions_frame(self) -> pd.DataFrame:
+        rows = []
+        for (symbol, product), pos in sorted(self.positions.items(), key=lambda kv: kv[0][0]):
+            price = self.last_price.get(symbol, pos.avg_price)
+            rows.append(
+                {
+                    "symbol": symbol,
+                    "product": product.value,
+                    "qty": pos.qty,
+                    "avg_price": pos.avg_price,
+                    "last_price": price,
+                    "value": pos.qty * price,
+                    "entry_ts": to_timestamp(pos.entry_ts),
+                }
+            )
+        return pd.DataFrame(rows, columns=POSITION_COLUMNS)
+
     def _gross_exposure(self) -> float:
         return sum(
             abs(pos.qty) * self.last_price.get(symbol, pos.avg_price)
@@ -774,6 +801,7 @@ ORDER_COLUMNS = [
     "id", "created_ts", "symbol", "side", "qty", "type", "price", "product", "tag",
     "stop_loss", "take_profit", "origin", "status", "reason",
 ]
+POSITION_COLUMNS = ["symbol", "product", "qty", "avg_price", "last_price", "value", "entry_ts"]
 REJECTION_COLUMNS = ["ts", "order_id", "symbol", "side", "qty", "product", "tag", "reason"]
 
 

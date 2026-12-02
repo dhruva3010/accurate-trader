@@ -12,7 +12,8 @@ import json
 import logging
 import time
 from bisect import bisect_right
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from datetime import time as time_of_day
 from pathlib import Path
 from typing import Callable
 from urllib.parse import quote
@@ -31,6 +32,13 @@ INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/N
 #: Earliest history Upstox serves for each kind of candle.
 INTRADAY_HISTORY_START = date(2022, 1, 1)
 DAILY_HISTORY_START = date(2000, 1, 1)
+
+#: Upstox keeps the current session's candles on a separate path and moves them
+#: into history some hours after midnight. Today's daily candle is only asked
+#: for after this time, when the session and its closing auction are over.
+#: Checked on 2 December 2026 at 16:05 IST: the path answered without a token
+#: and its daily candle already carried the closing auction price.
+TODAY_READY_AT = time_of_day(16, 0)
 
 #: Upstox allows 50 requests a second, 500 a minute and 2,000 per 30 minutes.
 #: These defaults stay under each limit.
@@ -154,6 +162,7 @@ class UpstoxBroker(Broker):
         rate_limiter: RateLimiter | None = None,
         max_retries: int = 4,
         sleep: Callable[[float], None] = time.sleep,
+        now: Callable[[], datetime] | None = None,
     ) -> None:
         self._token = access_token
         self._cache_dir = cache_dir
@@ -161,6 +170,7 @@ class UpstoxBroker(Broker):
         self._limiter = rate_limiter or RateLimiter()
         self._max_retries = max_retries
         self._sleep = sleep
+        self._now = now or (lambda: pd.Timestamp.now(tz=MARKET_TZ))
         self._instruments: list[Instrument] | None = None
 
     # ---- instruments -------------------------------------------------
@@ -224,11 +234,27 @@ class UpstoxBroker(Broker):
             parse_candles(self._get(self._candle_url(instrument, interval, lo, hi)))
             for lo, hi in request_windows(interval, start, end)
         ]
+        if interval.unit == "days":
+            # First in the list, so that history wins once it holds the same day.
+            frames.insert(0, self._todays_candle(instrument, start, end))
         frames = [f for f in frames if not f.empty]
         if not frames:
             return empty_candles()
         candles = normalise_candles(pd.concat(frames))
         return candles if interval.is_intraday else _at_midnight(candles)
+
+    def _todays_candle(self, instrument: Instrument, start: date, end: date) -> pd.DataFrame:
+        """Today's daily candle from the current-session path, once the session is over."""
+        now = pd.Timestamp(self._now()).tz_convert(MARKET_TZ)
+        today = now.date()
+        if not start <= today <= end or now.time() < TODAY_READY_AT or now.weekday() >= 5:
+            return empty_candles()
+        key = quote(instrument.key, safe="")
+        candles = _at_midnight(
+            parse_candles(self._get(f"{API_BASE}/historical-candle/intraday/{key}/days/1"))
+        )
+        # On a holiday the path may still hold the previous session. Keep only today.
+        return candles[candles.index.date == today]
 
     @staticmethod
     def _candle_url(instrument: Instrument, interval: Interval, start: date, end: date) -> str:
