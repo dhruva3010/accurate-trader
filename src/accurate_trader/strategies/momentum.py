@@ -13,6 +13,9 @@ returns, in the style of NSE's Nifty200 Momentum 30 index:
 * Optionally (``universe_size``), only the most traded stocks on each date are
   ranked. Give the strategy every stock you have data for and let this pick
   the list date by date, so that the test does not know today's index members.
+* Optionally (``enter_on_start``), the first portfolio is bought on the first
+  day the strategy runs instead of waiting for the next month to begin. A paper
+  or live account opened mid-month uses this. Later rebalances stay monthly.
 
 Run it on daily candles.
 """
@@ -44,6 +47,7 @@ class MomentumRotation(Strategy):
         market_filter: str | None = None,
         market_filter_days: int = 200,
         universe_size: int | None = None,
+        enter_on_start: bool = False,
     ) -> None:
         self.top_n = top_n
         self.rebalance_months = rebalance_months
@@ -51,6 +55,7 @@ class MomentumRotation(Strategy):
         self.market_filter = market_filter
         self.market_filter_days = market_filter_days
         self.universe_size = universe_size  # rank only the N most traded stocks on each date
+        self.enter_on_start = enter_on_start  # buy the first portfolio on the first bar
         self._score = pd.DataFrame()
         self._market_ok: pd.Series | None = None
         self._month: tuple[int, int] | None = None
@@ -86,9 +91,13 @@ class MomentumRotation(Strategy):
         first_bar = self._month is None
         self._month = month
         if first_bar:
-            return
-        self._months_seen += 1
-        if (self._months_seen - 1) % self.rebalance_months or now not in self._score.index:
+            if not self.enter_on_start:
+                return
+        else:
+            self._months_seen += 1
+            if (self._months_seen - 1) % self.rebalance_months:
+                return
+        if now not in self._score.index:
             return
 
         ranked = self._score.loc[now].dropna().sort_values(ascending=False)

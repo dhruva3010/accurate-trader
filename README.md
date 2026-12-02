@@ -11,7 +11,7 @@ Release 1 covers backtesting and paper trading only. It places no live orders.
 | 1 | Strategy research and shortlist | Done |
 | 2 | Data layer and backtest engine | Done |
 | 3 | Shortlisted strategies and the evaluation command | Done. All five strategies run on real data (see Results on real data) |
-| 4 | Paper trading on the live Upstox feed | Later |
+| 4 | Paper trading | Command done (see Paper trading). A paper account for `momentum` is the next thing to run |
 | 5 | News agent | Later |
 
 ## Setup
@@ -48,18 +48,25 @@ at backtest --strategy sma-cross --symbols RELIANCE,TCS --interval 1d --out runs
 
 # See what cleaning changes in the stored daily candles, and the big falls it leaves alone
 at check-data
+
+# Open a paper account, then bring it up to date after each market close
+at paper-start --dir paper/momentum --strategy momentum --symbols-file universes/all.txt \
+    --param universe_size=200 --param enter_on_start=true --benchmark NIFTYBEES
+at paper-step --dir paper/momentum --update watch
 ```
 
 ## Strategies
 
-| Name | Type | Candles | Rule in one line |
-| --- | --- | --- | --- |
-| `orb` | Intraday | 1m | Trade the breakout of the first 5 minutes, only in the stocks with the highest opening relative volume |
-| `vwap-trend` | Intraday | 5m | Long above the session VWAP, short below, flat overnight |
-| `momentum` | Delivery | 1d | Hold the top stocks by volatility-adjusted 6 and 12 month return, rebalanced monthly |
-| `rsi2` | Delivery | 1d | Buy a sharp dip in an uptrend, sell when it recovers above its 5-day average |
-| `index-trend` | Delivery | 1d | Hold an index ETF while the index is above its 200-day average |
-| `sma-cross` | Delivery | 1d | Demonstration only. It exercises the engine and is not a shortlisted strategy |
+| Name | Type | Candles | Rule in one line | After testing |
+| --- | --- | --- | --- | --- |
+| `momentum` | Delivery | 1d | Hold the top stocks by volatility-adjusted 6 and 12 month return, rebalanced monthly | Passed. Paper traded |
+| `index-trend` | Delivery | 1d | Hold an index ETF while the index is above its 200-day average | Inconclusive. Not traded |
+| `rsi2` | Delivery | 1d | Buy a sharp dip in an uptrend, sell when it recovers above its 5-day average | Failed. Dropped |
+| `vwap-trend` | Intraday | 5m | Long above the session VWAP, short below, flat overnight | Failed. Dropped |
+| `orb` | Intraday | 1m | Trade the breakout of the first 5 minutes, only in the stocks with the highest opening relative volume | Failed. Dropped |
+| `sma-cross` | Delivery | 1d | Demonstration only. It exercises the engine and is not a shortlisted strategy | Not tested |
+
+The dropped strategies stay in the code so that their results can be reproduced. They are not paper traded.
 
 Each strategy file under `src/accurate_trader/strategies/` states its rules and the paper they come from. Settings can be changed with `--param`, for example `--param top_n=10`.
 
@@ -111,6 +118,40 @@ Three things changed the momentum number, and each made it smaller and more beli
 - **Delisted stocks are still missing.** Upstox serves only stocks listed today, so a company that went to zero is not in the test. This flatters every result here by an unknown amount.
 
 Ten trades made 63% of the momentum profit out of sample, so a real account that misses a few of them would do much worse. Nearby settings give similar results (`top_n` 10, 20, 30: +557%, +526%, +457% at normal slippage).
+
+## Paper trading
+
+A paper account runs a strategy forward on real candles and never sends an order. There is no order-placing code in this project.
+
+```bash
+at paper-start --dir paper/momentum --strategy momentum --symbols-file universes/all.txt \
+    --param universe_size=200 --param enter_on_start=true --benchmark NIFTYBEES
+at paper-step --dir paper/momentum --update all      # first run, and about once a week
+at paper-step --dir paper/momentum --update watch    # every trading day after 16:00 IST
+```
+
+`paper-start` fixes the rules: strategy, settings, symbols, capital and opening date. They cannot be changed afterwards. `enter_on_start=true` makes `momentum` buy its first portfolio on the opening day instead of waiting for the next month to begin.
+
+`paper-step` downloads new daily candles, replays the account with the same engine the backtests use, and writes these files into the account's folder:
+
+| File | What it holds |
+| --- | --- |
+| `status.md` | Account value, holdings, the orders for the next session's open, and the checks below |
+| `next-orders.csv` | The orders for the next session's open |
+| `orders.csv` | The journal: every order, with the time it was first published. Never rewritten |
+| `fills.csv` | Each fill, whether its order was published before that session opened, and measured slippage |
+| `positions.csv`, `equity.csv` | Holdings and the account value day by day |
+| `watch.txt` | The 400 most traded symbols and the holdings, which `--update watch` keeps fresh |
+
+What keeps it honest:
+
+- **Orders are published before they fill.** A fill counts as on time only if its order was in the journal before that session opened at 09:15. The rest are reported as late.
+- **The past cannot be rewritten quietly.** If the stored candles later give a different order from one in the journal, `status.md` says so.
+- **Half-published days are not used.** Upstox publishes a day's candles symbol by symbol. A day is used only when nearly all watched symbols have it. After 16:00 IST the day's candle is read from Upstox's current-session path, so orders for tomorrow can be published this evening.
+- **Splits and bonuses do not look like crashes.** When Upstox rewrites a stock's past prices, the daily update notices that a stored close has changed and downloads that stock's history again.
+- **Slippage is measured.** Fills are assumed at the opening price plus slippage. For each fill, the 1-minute candles of that day show what actually traded in the first minute and the first five minutes.
+
+What it does not do: it does not read a live order book, so the measured slippage is from candles, and it does not model an order too large for the opening trades. For a ₹5 lakh account in the 200 most traded stocks both are small.
 
 ## Data limits
 

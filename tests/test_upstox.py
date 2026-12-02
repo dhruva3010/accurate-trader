@@ -2,6 +2,7 @@ import gzip
 import json
 from datetime import date
 
+import pandas as pd
 import pytest
 
 from accurate_trader.brokers.base import BrokerError
@@ -168,6 +169,62 @@ def test_daily_candles_are_stamped_at_midnight_with_one_row_per_day():
         "2016-01-04T00:00:00+05:30",
     ]
     assert frame["close"].tolist() == [873.05, 870.55, 871.45, 872.95, 875.85]
+
+
+def at_time(text):
+    return lambda: pd.Timestamp(text, tz="Asia/Kolkata")
+
+
+def test_todays_daily_candle_comes_from_the_current_session_path_after_the_close():
+    # Seen on the live API on 2 December 2026 at 16:05 IST: history ended on
+    # 1 December, and the current-session path already had 2 December.
+    history = candle_body(["2026-12-01T00:00:00+05:30", 1378.0, 1388.0, 1367.7, 1369.1, 20591561, 0])
+    today = candle_body(["2026-12-02T00:00:00+05:30", 1362.1, 1368.0, 1340.0, 1349.1, 16139138, 0])
+    session = FakeSession([FakeResponse(body=history), FakeResponse(body=today)])
+    api = UpstoxBroker(None, session=session, rate_limiter=RateLimiter(limits=((1.0, 1000),)),
+                       now=at_time("2026-12-02 16:05"))
+
+    frame = api.historical_candles(RELIANCE, Interval.parse("1d"), date(2026, 12, 1), date(2026, 12, 2))
+
+    assert session.calls[1][0].endswith("/historical-candle/intraday/NSE_EQ%7CINE002A01018/days/1")
+    assert [ts.date().isoformat() for ts in frame.index] == ["2026-12-01", "2026-12-02"]
+    assert frame["close"].tolist() == [1369.1, 1349.1]
+
+
+def test_todays_candle_is_not_asked_for_while_the_market_may_be_open():
+    history = candle_body(["2026-12-01T00:00:00+05:30", 1378.0, 1388.0, 1367.7, 1369.1, 20591561, 0])
+    session = FakeSession([FakeResponse(body=history)])
+    api = UpstoxBroker(None, session=session, rate_limiter=RateLimiter(limits=((1.0, 1000),)),
+                       now=at_time("2026-12-02 15:59"))
+    frame = api.historical_candles(RELIANCE, Interval.parse("1d"), date(2026, 12, 1), date(2026, 12, 2))
+    assert len(session.calls) == 1
+    assert [ts.date().isoformat() for ts in frame.index] == ["2026-12-01"]
+
+
+def test_history_wins_over_the_current_session_candle_and_old_sessions_are_ignored():
+    official = candle_body(["2026-12-02T00:00:00+05:30", 1362.1, 1368.0, 1340.0, 1349.5, 16200000, 0])
+    provisional = candle_body(["2026-12-02T00:00:00+05:30", 1362.1, 1368.0, 1340.0, 1349.1, 16139138, 0])
+    session = FakeSession([FakeResponse(body=official), FakeResponse(body=provisional)])
+    api = UpstoxBroker(None, session=session, rate_limiter=RateLimiter(limits=((1.0, 1000),)),
+                       now=at_time("2026-12-02 23:00"))
+    frame = api.historical_candles(RELIANCE, Interval.parse("1d"), date(2026, 12, 2), date(2026, 12, 2))
+    assert frame["close"].tolist() == [1349.5]
+
+    # On a weekday holiday the current-session path still holds the last session.
+    # It must not be stored under the holiday's date.
+    monday = candle_body(["2026-12-07T00:00:00+05:30", 1350.0, 1360.0, 1345.0, 1355.0, 100, 0])
+    session = FakeSession([FakeResponse(body=candle_body()), FakeResponse(body=monday)])
+    api = UpstoxBroker(None, session=session, rate_limiter=RateLimiter(limits=((1.0, 1000),)),
+                       now=at_time("2026-12-08 18:00"))
+    frame = api.historical_candles(RELIANCE, Interval.parse("1d"), date(2026, 12, 8), date(2026, 12, 8))
+    assert frame.empty and len(session.calls) == 2
+
+    # At a weekend the path is not asked at all.
+    session = FakeSession([FakeResponse(body=candle_body())])
+    api = UpstoxBroker(None, session=session, rate_limiter=RateLimiter(limits=((1.0, 1000),)),
+                       now=at_time("2026-12-05 18:00"))
+    api.historical_candles(RELIANCE, Interval.parse("1d"), date(2026, 12, 5), date(2026, 12, 5))
+    assert len(session.calls) == 1
 
 
 def test_intraday_candles_keep_their_time_of_day():

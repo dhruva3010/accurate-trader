@@ -1,0 +1,442 @@
+"""Paper trading: run a strategy forward on real candles. No order is ever sent.
+
+A paper account is a folder. ``account.json`` fixes the rules on the day the
+account is opened: strategy, settings, symbols, capital and opening date.
+Each ``step`` then replays those rules on the candles stored so far, with the
+same engine the backtests use, and writes what the account holds, what it
+filled and which orders it wants at the next session's open.
+
+Replaying is simple and exact, but on its own it would let later data rewrite
+the past. Two things prevent that:
+
+* ``orders.csv`` is a journal. An order is written there, with the time, the
+  first time a step produces it, and is never changed afterwards. A fill only
+  counts as on time if its order was in the journal before that session
+  opened. An order the replay no longer produces is reported as withdrawn.
+* A step only uses days for which nearly every watched symbol has a candle.
+  Upstox publishes a day's candles symbol by symbol, and ranking stocks on a
+  half-published day would give orders that change once the rest arrives.
+
+Slippage is measured, not assumed: when 1-minute candles for a fill's day are
+stored, the fill's opening price is compared with what traded in the first
+minute and the first five minutes after the open.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from dataclasses import asdict, dataclass, field
+from datetime import date, time
+from pathlib import Path
+from statistics import median
+from typing import Callable
+
+import pandas as pd
+
+from .backtest import EngineConfig, MarketData, run_backtest
+from .costs import SlippageModel
+from .models import MARKET_TZ
+from .strategies import REGISTRY
+
+ACCOUNT_FILE = "account.json"
+JOURNAL_FILE = "orders.csv"
+JOURNAL_COLUMNS = ["published_at", "signal_date", "symbol", "side", "qty", "reference_price"]
+SESSION_OPEN = time(9, 15)
+
+#: A day counts as complete when it has at least this share of the candles a
+#: normal recent day has.
+COMPLETE_SHARE = 0.98
+#: How many of the most traded symbols are kept fresh every day.
+WATCH_SIZE = 400
+TURNOVER_DAYS = 126
+
+
+@dataclass(frozen=True)
+class Account:
+    name: str
+    strategy: str
+    params: dict
+    symbols: list[str]
+    capital: float
+    slippage_bps: float
+    trade_from: date
+    benchmark: str | None = None
+    created_at: str = ""
+
+    def save(self, folder: Path) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / ACCOUNT_FILE
+        if path.exists():
+            raise FileExistsError(
+                f"{path} already exists. A paper account's rules are fixed when it is opened; "
+                "open a new account in another folder instead."
+            )
+        data = asdict(self) | {"trade_from": self.trade_from.isoformat()}
+        path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+
+    @classmethod
+    def load(cls, folder: Path) -> "Account":
+        path = folder / ACCOUNT_FILE
+        if not path.exists():
+            raise FileNotFoundError(f"No paper account in {folder}. Run `at paper-start` first.")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["trade_from"] = date.fromisoformat(data["trade_from"])
+        return cls(**data)
+
+
+@dataclass
+class StepResult:
+    account: Account
+    data_through: date | None
+    skipped_days: list[date]  # newer days left out because their candles are incomplete
+    equity: float
+    cash: float
+    return_pct: float
+    benchmark_return_pct: float | None
+    positions: pd.DataFrame
+    next_orders: pd.DataFrame  # orders waiting for the next session's open
+    fills: pd.DataFrame
+    new_orders: int  # orders written to the journal by this step
+    differences: list[str] = field(default_factory=list)  # journal against replay
+    watch: list[str] = field(default_factory=list)
+    status: str = ""
+
+    @property
+    def unmeasured_fills(self) -> pd.DataFrame:
+        """Fills with no 1-minute candles stored yet, so no measured slippage."""
+        if self.fills.empty:
+            return self.fills
+        return self.fills[self.fills["first_minute_bps"].isna()]
+
+
+# ---- which days and symbols to use ----------------------------------
+
+
+def last_complete_day(
+    frames: dict[str, pd.DataFrame], watch: list[str] | None = None, lookback: int = 20
+) -> tuple[pd.Timestamp | None, list[date]]:
+    """The newest day with a normal number of candles, and the newer days skipped."""
+    names = [s for s in (watch or frames) if s in frames] or list(frames)
+    counts: Counter = Counter()
+    for symbol in names:
+        counts.update(frames[symbol].index[-(lookback + 10):])
+    days = sorted(counts)
+    skipped: list[date] = []
+    for i in range(len(days) - 1, -1, -1):
+        earlier = [counts[d] for d in days[max(0, i - lookback):i]]
+        if not earlier or counts[days[i]] >= COMPLETE_SHARE * median(earlier):
+            return days[i], skipped[::-1]
+        skipped.append(days[i].date())
+    return None, skipped[::-1]
+
+
+def most_traded(frames: dict[str, pd.DataFrame], day: pd.Timestamp, size: int) -> list[str]:
+    """The ``size`` symbols with the highest median traded value up to ``day``."""
+    recent = day - pd.Timedelta(days=10)
+    scores = {}
+    for symbol, frame in frames.items():
+        if frame.empty or frame.index[-1] < recent:
+            continue
+        tail = frame.iloc[-TURNOVER_DAYS:]
+        scores[symbol] = float((tail["close"] * tail["volume"]).median())
+    return sorted(sorted(scores), key=lambda s: -scores[s])[:size]
+
+
+# ---- one step --------------------------------------------------------
+
+
+def step(
+    folder: Path,
+    frames: dict[str, pd.DataFrame],
+    *,
+    now: pd.Timestamp | None = None,
+    benchmark: pd.DataFrame | None = None,
+    minute_reader: Callable[[str, date], pd.DataFrame] | None = None,
+) -> StepResult:
+    """Replay the account on ``frames`` (daily candles) and write its files."""
+    folder = Path(folder)
+    account = Account.load(folder)
+    now = pd.Timestamp(now) if now is not None else pd.Timestamp.now(tz=MARKET_TZ)
+
+    watch_path = folder / "watch.txt"
+    watch = watch_path.read_text(encoding="utf-8").split() if watch_path.exists() else None
+    day, skipped = last_complete_day(frames, watch)
+    opening = pd.Timestamp(account.trade_from, tz=MARKET_TZ)
+    if day is None or day < opening:
+        result = StepResult(
+            account, day.date() if day is not None else None, skipped, account.capital,
+            account.capital, 0.0, None, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), 0,
+        )
+        result.status = _status(result)
+        (folder / "status.md").write_text(result.status, encoding="utf-8")
+        return result
+
+    frames = {s: f[f.index <= day] for s, f in frames.items()}
+    frames = {s: f for s, f in frames.items() if not f.empty}
+    config = EngineConfig(
+        capital=account.capital,
+        slippage=SlippageModel(bps=account.slippage_bps),
+        trade_from=account.trade_from,
+        close_at_end=False,
+    )
+    run = run_backtest(MarketData(frames), REGISTRY[account.strategy](**account.params), config)
+
+    orders = run.orders[run.orders["origin"] == "strategy"].copy()
+    orders["signal_date"] = [ts.date().isoformat() for ts in orders["created_ts"]]
+    orders["reference_price"] = [
+        float(frames[s]["close"].asof(ts)) for s, ts in zip(orders["symbol"], orders["created_ts"])
+    ]
+
+    journal, new_orders, differences = _update_journal(folder, orders, now)
+    fills = _fills(run, orders, journal, frames, account.slippage_bps, minute_reader)
+    pending = orders[orders["status"] == "PENDING"]
+    next_orders = pending[["signal_date", "symbol", "side", "qty", "reference_price"]].copy()
+    next_orders["value"] = next_orders["qty"] * next_orders["reference_price"]
+
+    positions = run.positions.copy()
+    equity = float(run.equity.iloc[-1])
+    cash = equity - float(positions["value"].sum())
+    bench = None
+    if benchmark is not None:
+        closes = benchmark["close"][(benchmark.index >= opening) & (benchmark.index <= day)]
+        if len(closes):
+            bench = 100.0 * (float(closes.iloc[-1]) / float(closes.iloc[0]) - 1.0)
+
+    new_watch = sorted(set(most_traded(frames, day, WATCH_SIZE)) | set(positions["symbol"]))
+    result = StepResult(
+        account=account,
+        data_through=day.date(),
+        skipped_days=skipped,
+        equity=equity,
+        cash=cash,
+        return_pct=100.0 * (equity / account.capital - 1.0),
+        benchmark_return_pct=bench,
+        positions=positions,
+        next_orders=next_orders.reset_index(drop=True),
+        fills=fills,
+        new_orders=new_orders,
+        differences=differences,
+        watch=new_watch,
+    )
+    result.status = _status(result)
+
+    watch_path.write_text("\n".join(new_watch) + "\n", encoding="utf-8")
+    positions.to_csv(folder / "positions.csv", index=False)
+    fills.to_csv(folder / "fills.csv", index=False)
+    result.next_orders.to_csv(folder / "next-orders.csv", index=False)
+    run.equity.to_csv(folder / "equity.csv")
+    (folder / "status.md").write_text(result.status, encoding="utf-8")
+    return result
+
+
+def _update_journal(
+    folder: Path, orders: pd.DataFrame, now: pd.Timestamp
+) -> tuple[pd.DataFrame, int, list[str]]:
+    """Add orders seen for the first time and compare the rest with the replay."""
+    path = folder / JOURNAL_FILE
+    if path.exists():
+        journal = pd.read_csv(path, dtype={"signal_date": str, "symbol": str, "side": str})
+    else:
+        journal = pd.DataFrame(columns=JOURNAL_COLUMNS)
+
+    def key(row) -> tuple[str, str, str]:
+        return (row["signal_date"], row["symbol"], row["side"])
+
+    wanted = orders.groupby(["signal_date", "symbol", "side"], sort=False).agg(
+        qty=("qty", "sum"), reference_price=("reference_price", "first")
+    ).reset_index()
+    known = {key(row): int(row["qty"]) for _, row in journal.iterrows()}
+
+    added = [row for _, row in wanted.iterrows() if key(row) not in known]
+    if added:
+        rows = pd.DataFrame(added)[["signal_date", "symbol", "side", "qty", "reference_price"]]
+        rows.insert(0, "published_at", now.isoformat(timespec="seconds"))
+        journal = rows if journal.empty else pd.concat([journal, rows], ignore_index=True)
+        tmp = path.with_suffix(".csv.tmp")
+        journal.to_csv(tmp, index=False)
+        tmp.replace(path)
+
+    differences = []
+    replayed = {key(row): int(row["qty"]) for _, row in wanted.iterrows()}
+    for item, qty in known.items():
+        label = f"{item[2]} {item[1]} (signal {item[0]})"
+        if item not in replayed:
+            differences.append(
+                f"{label} was published, but the candles stored now no longer produce it."
+            )
+        elif replayed[item] != qty:
+            differences.append(
+                f"{label} was published for {qty} shares; the candles stored now give "
+                f"{replayed[item]}."
+            )
+    return journal, len(added), differences
+
+
+def _fills(
+    run,
+    orders: pd.DataFrame,
+    journal: pd.DataFrame,
+    frames: dict[str, pd.DataFrame],
+    assumed_bps: float,
+    minute_reader: Callable[[str, date], pd.DataFrame] | None,
+) -> pd.DataFrame:
+    columns = [
+        "date", "symbol", "side", "qty", "price", "open", "charges", "signal_date",
+        "published_at", "on_time", "first_minute_bps", "five_minute_bps",
+    ]
+    if run.fills.empty:
+        return pd.DataFrame(columns=columns)
+    signal = dict(zip(orders["id"], orders["signal_date"]))
+    published = {
+        (row["signal_date"], row["symbol"], row["side"]): pd.Timestamp(row["published_at"])
+        for _, row in journal.iterrows()
+    }
+    rows = []
+    for fill in run.fills.itertuples():
+        if fill.order_id not in signal:
+            continue  # an exit the engine made on its own, such as a stop loss
+        ts, buy = fill.ts, fill.side == "BUY"
+        opened = float(frames[fill.symbol].at[ts, "open"])
+        at = published.get((signal[fill.order_id], fill.symbol, fill.side))
+        deadline = pd.Timestamp.combine(ts.date(), SESSION_OPEN).tz_localize(MARKET_TZ)
+        first = five = float("nan")
+        minutes = minute_reader(fill.symbol, ts.date()) if minute_reader else None
+        if minutes is not None and not minutes.empty:
+            first, five = _measured_bps(minutes, opened, buy)
+        rows.append(
+            {
+                "date": ts.date().isoformat(),
+                "symbol": fill.symbol,
+                "side": fill.side,
+                "qty": int(fill.qty),
+                "price": float(fill.price),
+                "open": opened,
+                "charges": float(fill.charges),
+                "signal_date": signal[fill.order_id],
+                "published_at": at.isoformat(timespec="seconds") if at is not None else "",
+                "on_time": bool(at is not None and at < deadline),
+                "first_minute_bps": first,
+                "five_minute_bps": five,
+            }
+        )
+    return pd.DataFrame(rows, columns=columns)
+
+
+def _measured_bps(minutes: pd.DataFrame, opened: float, buy: bool) -> tuple[float, float]:
+    """How far the first minute and the first five minutes traded from the open.
+
+    Positive means worse than the opening price for this order: higher for a
+    buy, lower for a sale. Prices inside a candle are weighted by its volume.
+    """
+    start = pd.Timestamp.combine(minutes.index[0].date(), SESSION_OPEN).tz_localize(MARKET_TZ)
+    sign = 1.0 if buy else -1.0
+    out = []
+    for length in (1, 5):
+        part = minutes[(minutes.index >= start) & (minutes.index < start + pd.Timedelta(minutes=length))]
+        volume = float(part["volume"].sum())
+        if part.empty or volume <= 0 or opened <= 0:
+            out.append(float("nan"))
+            continue
+        typical = (part["high"] + part["low"] + part["close"]) / 3.0
+        price = float((typical * part["volume"]).sum() / volume)
+        out.append(sign * (price / opened - 1.0) * 1e4)
+    return out[0], out[1]
+
+
+# ---- the status page -------------------------------------------------
+
+
+def _rupees(value: float) -> str:
+    return f"₹{value:,.0f}"
+
+
+def _table(frame: pd.DataFrame, columns: dict[str, str]) -> list[str]:
+    lines = ["| " + " | ".join(columns.values()) + " |", "|" + " --- |" * len(columns)]
+    for _, row in frame.iterrows():
+        cells = []
+        for name in columns:
+            value = row[name]
+            if isinstance(value, float):
+                value = f"{value:,.2f}"
+            cells.append(str(value))
+        lines.append("| " + " | ".join(cells) + " |")
+    return lines
+
+
+def _status(r: StepResult) -> str:
+    a = r.account
+    lines = [
+        f"# Paper account: {a.name}",
+        "",
+        "This is a paper account. No order is sent to any broker.",
+        "",
+        f"- Strategy: `{a.strategy}` with {a.params or 'default settings'}",
+        f"- Opened on {a.trade_from.isoformat()} with {_rupees(a.capital)}",
+    ]
+    if r.data_through is None or r.data_through < a.trade_from:
+        lines.append(
+            "- No complete day of candles on or after the opening date yet, so nothing has happened."
+        )
+        if r.skipped_days:
+            lines.append(_skipped(r.skipped_days))
+        return "\n".join(lines) + "\n"
+
+    lines.append(f"- Candles used through {r.data_through.isoformat()}")
+    if r.skipped_days:
+        lines.append(_skipped(r.skipped_days))
+    lines.append(f"- Account value: {_rupees(r.equity)} ({r.return_pct:+.2f}% since opening)")
+    if r.benchmark_return_pct is not None:
+        lines.append(f"- {a.benchmark} over the same days: {r.benchmark_return_pct:+.2f}%")
+    lines.append(f"- Cash: {_rupees(r.cash)}")
+
+    lines += ["", "## Orders for the next session's open", ""]
+    if r.next_orders.empty:
+        lines.append("None.")
+    else:
+        lines += _table(
+            r.next_orders,
+            {"symbol": "Symbol", "side": "Side", "qty": "Shares",
+             "reference_price": "Last close", "value": "Value"},
+        )
+
+    lines += ["", f"## Holdings ({len(r.positions)})", ""]
+    if r.positions.empty:
+        lines.append("None.")
+    else:
+        held = r.positions.copy()
+        held["gain_pct"] = 100.0 * (held["last_price"] / held["avg_price"] - 1.0)
+        lines += _table(
+            held,
+            {"symbol": "Symbol", "qty": "Shares", "avg_price": "Bought at",
+             "last_price": "Last close", "value": "Value", "gain_pct": "Gain %"},
+        )
+
+    lines += ["", "## Fills", ""]
+    if r.fills.empty:
+        lines.append("None yet.")
+    else:
+        on_time = int(r.fills["on_time"].sum())
+        lines.append(
+            f"{len(r.fills)} fills. {on_time} had their order published before that session "
+            f"opened, {len(r.fills) - on_time} did not."
+        )
+        measured = r.fills.dropna(subset=["first_minute_bps"])
+        if measured.empty:
+            lines.append("Slippage has not been measured yet: no 1-minute candles are stored for the fill days.")
+        else:
+            lines.append(
+                f"Measured on {len(measured)} fills against the opening price: the first minute "
+                f"traded {measured['first_minute_bps'].mean():+.1f} basis points worse on average, "
+                f"the first five minutes {measured['five_minute_bps'].mean():+.1f}. "
+                f"The account assumes {a.slippage_bps:g}."
+            )
+
+    lines += ["", "## Checks", ""]
+    lines += [f"- {d}" for d in r.differences] or ["- Every published order still matches the replay."]
+    return "\n".join(lines) + "\n"
+
+
+def _skipped(days: list[date]) -> str:
+    shown = ", ".join(d.isoformat() for d in days)
+    return f"- Left out because their candles are incomplete so far: {shown}"
