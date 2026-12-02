@@ -33,6 +33,12 @@ INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/N
 INTRADAY_HISTORY_START = date(2022, 1, 1)
 DAILY_HISTORY_START = date(2000, 1, 1)
 
+#: Share series kept from the instrument file. EQ is the normal series. BE and
+#: BZ are trade-for-trade series: delivery only, which a stock can be moved into
+#: at any time. Seen on 2 December 2026: BALKRISHNA was EQ one day and BE the
+#: next. Dropping those rows would stop the candles of a stock that is held.
+EQUITY_SERIES = ("EQ", "BE", "BZ")
+
 #: Upstox keeps the current session's candles on a separate path and moves them
 #: into history some hours after midnight. Today's daily candle is only asked
 #: for after this time, when the session and its closing auction are over.
@@ -201,7 +207,7 @@ class UpstoxBroker(Broker):
         for row in rows:
             segment = row.get("segment")
             kind = row.get("instrument_type")
-            is_equity = segment == "NSE_EQ" and kind == "EQ"
+            is_equity = segment == "NSE_EQ" and kind in EQUITY_SERIES
             is_index = segment == "NSE_INDEX"
             if not (is_equity or is_index) or not row.get("instrument_key"):
                 continue

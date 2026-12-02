@@ -302,7 +302,7 @@ def test_rate_limiter_waits_when_a_window_is_full():
 # ---- instruments -----------------------------------------------------
 
 
-def test_instrument_file_is_filtered_to_equities_and_indices(tmp_path):
+def test_instrument_file_is_filtered_to_shares_and_indices(tmp_path):
     rows = [
         {"segment": "NSE_EQ", "instrument_type": "EQ", "trading_symbol": "RELIANCE",
          "name": "RELIANCE INDUSTRIES LTD", "instrument_key": "NSE_EQ|INE002A01018",
@@ -317,7 +317,9 @@ def test_instrument_file_is_filtered_to_equities_and_indices(tmp_path):
     session = FakeSession([FakeResponse(content=gzip.compress(json.dumps(rows).encode()))])
     b = UpstoxBroker(None, session=session, cache_dir=tmp_path)
 
-    assert [i.symbol for i in b.instruments()] == ["RELIANCE", "NIFTY"]
+    # JOCIL is in the trade-for-trade series. It is kept, so that a stock moved
+    # there keeps getting candles.
+    assert [i.symbol for i in b.instruments()] == ["RELIANCE", "JOCIL", "NIFTY"]
     assert b.instrument("reliance").key == "NSE_EQ|INE002A01018"
     assert b.instrument("reliance").tick_size == pytest.approx(0.05)
     assert b.instrument("Nifty 50").is_index
@@ -326,4 +328,4 @@ def test_instrument_file_is_filtered_to_equities_and_indices(tmp_path):
 
     # A second adapter reads the cached file and makes no request.
     again = UpstoxBroker(None, session=FakeSession([]), cache_dir=tmp_path)
-    assert len(again.instruments()) == 2
+    assert len(again.instruments()) == 3

@@ -187,6 +187,27 @@ def test_incomplete_days_do_not_move_the_account(tmp_path):
     assert "Left out because their candles are incomplete" in result.status
 
 
+def test_a_holding_whose_candles_stop_is_reported(tmp_path):
+    # Sixty quiet stocks beside the five, so that one missing symbol does not
+    # make a whole day look half-published.
+    quiet = {f"Q{i:02d}": stock(0.0001 * (i % 5)) for i in range(60)}
+    folder = open_account(tmp_path / "acct", symbols=sorted(GROWTH) + sorted(quiet))
+    step(folder, frames_through(OPENING) | {s: f[f.index <= OPENING] for s, f in quiet.items()},
+         now=evening(OPENING))
+
+    frames = frames_through(DAYS[410]) | {s: f[f.index <= DAYS[410]] for s, f in quiet.items()}
+    frames["B"] = frames["B"][frames["B"].index <= DAYS[405]]  # B stops trading while held
+    result = step(folder, frames, now=evening(DAYS[410]))
+
+    assert result.data_through == DAYS[410].date()
+    assert sorted(result.positions["symbol"]) == ["A", "B"]
+    assert len(result.differences) == 1
+    assert result.differences[0].startswith(
+        f"B is held or on order but has no candle after {DAYS[405].date()}"
+    )
+    assert "- B is held" in result.status
+
+
 def test_nothing_happens_before_the_opening_date(tmp_path):
     folder = open_account(tmp_path / "acct")
     result = step(folder, frames_through(DAYS[399]), now=evening(DAYS[399]))
