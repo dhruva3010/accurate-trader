@@ -10,7 +10,7 @@ Release 1 covers backtesting and paper trading only. It places no live orders.
 | --- | --- | --- |
 | 1 | Strategy research and shortlist | Done |
 | 2 | Data layer and backtest engine | Done |
-| 3 | Shortlisted strategies and the evaluation command | Code done. Daily strategies run once on real data (see First results). Intraday strategies not run yet |
+| 3 | Shortlisted strategies and the evaluation command | Done. All five strategies run on real data (see Results on real data) |
 | 4 | Paper trading on the live Upstox feed | Later |
 | 5 | News agent | Later |
 
@@ -90,19 +90,27 @@ at evaluate --strategy momentum --symbols-file universes/all.txt --interval 1d \
 
 A pass means the strategy survived this test. It does not mean it will make money.
 
-Symbol list files are plain text with one trading symbol per line. `universes/nifty100.txt` and `universes/nifty200.txt` hold the index members on 2 December 2026, taken from NSE's official files. They are today's members, not the members on each past date, which matters a great deal (see First results).
+Symbol list files are plain text with one trading symbol per line. `universes/nifty100.txt` and `universes/nifty200.txt` hold the index members on 2 December 2026, taken from NSE's official files. They are today's members, not the members on each past date, which matters a great deal (see Results on real data).
 
-## First results on real data
+## Results on real data
 
-Run on 2 December 2026 with daily candles from 2005, split at 2019-01-01, starting capital ₹5,00,000. The out-of-sample figures are at stressed slippage, after all costs.
+Run on 2 December 2026 with starting capital ₹5,00,000. Daily strategies use candles from 2005 and are split at 2019-01-01. Intraday strategies use candles from 2022 and are split at 2025-01-01. Returns are after all costs at stressed slippage, and the out-of-sample part decides the verdict.
 
-| Strategy | Symbols | Verdict | Out of sample | Buy and hold NIFTYBEES | What it means |
-| --- | --- | --- | --- | --- | --- |
-| `momentum` | NIFTY 200 | PASS | +1039%, drawdown 38% | +160%, drawdown 36% | Not trustworthy yet. See below |
-| `rsi2` | NIFTY 100 | FAIL | -40%, drawdown 43% | +160%, drawdown 36% | About 0.1% profit per trade before stress, so slippage decides the result |
-| `index-trend` | NIFTYBEES, BANKBEES | INCONCLUSIVE | +46%, drawdown 13% | +152%, drawdown 42% (both ETFs) | Only 12 trades. It cut the drawdown and gave up most of the return |
+| Strategy | Symbols | Verdict | Result | What it means |
+| --- | --- | --- | --- | --- |
+| `momentum` | The 200 most traded NSE stocks on each date | PASS | +508% out of sample (25.6% a year), drawdown 35% | Beat NIFTYBEES (+160%, drawdown 36%) and the same 200 stocks held in equal weight (+202% before costs). Its worst fall before 2019 was 72%, and it lost 18% in 2025 |
+| `rsi2` | The 100 most traded NSE stocks on each date | FAIL | -75% out of sample | Over 21 years the trades made ₹18.66 lakh before charges and paid ₹18.71 lakh in charges |
+| `index-trend` | NIFTYBEES, BANKBEES | INCONCLUSIVE | +46% out of sample, drawdown 13% | Only 12 trades. Buy and hold made +152% with a drawdown of 42% |
+| `vwap-trend` | 2 ETFs, and 6 large stocks | FAIL | Lost over 99% before the split | With no charges and no slippage it made +17% over 10,744 trades. Costs take all of it many times over |
+| `orb` | Today's NIFTY 100 | FAIL | -75% out of sample, after losing 90% before the split | 45% of trades are stopped in the minute they enter, where a 1-minute candle cannot show which price came first. On the kindest reading of those fills it still loses 70% over five years after costs |
 
-The momentum number is inflated by the symbol list. The list is today's NIFTY 200, so it already contains the stocks that went on to multiply. The 47 symbols whose data starts in 2017 or later produced about 45% of the out-of-sample profit. The result needs a symbol list built only from what was known on each date before it means anything.
+Three things changed the momentum number, and each made it smaller and more believable:
+
+- **The stock list.** On today's NIFTY 200 the same rules show +1107%, because that list already contains the stocks that went on to multiply. The honest run starts from 2,426 NSE stocks and on each date keeps the 200 with the highest traded value over the previous six months (`universe_size=200`).
+- **The data.** Cleaning changes 339 of 2,429 symbols. `at check-data` lists each change, and the 98 one-day falls beyond 40% that it leaves alone. Many of those are demergers not yet in the adjustment list.
+- **Delisted stocks are still missing.** Upstox serves only stocks listed today, so a company that went to zero is not in the test. This flatters every result here by an unknown amount.
+
+Ten trades made 63% of the momentum profit out of sample, so a real account that misses a few of them would do much worse. Nearby settings give similar results (`top_n` 10, 20, 30: +557%, +526%, +457% at normal slippage).
 
 ## Data limits
 
