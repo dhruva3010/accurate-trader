@@ -126,7 +126,7 @@ A paper account runs a strategy forward on real candles and never sends an order
 ```bash
 at paper-start --dir paper/momentum --strategy momentum --symbols-file universes/all.txt \
     --param universe_size=200 --param enter_on_start=true --benchmark NIFTYBEES
-at paper-step --dir paper/momentum --update all      # first run, and about once a week
+at paper-step --dir paper/momentum --update all      # first run, and once a week (quickest at a weekend)
 at paper-step --dir paper/momentum --update watch    # every trading day after 16:00 IST
 ```
 

@@ -314,13 +314,21 @@ def cmd_paper_step(args: argparse.Namespace, settings: Settings) -> int:
         symbols = account.symbols
         if args.update == "watch" and watch.exists():
             symbols = watch.read_text(encoding="utf-8").split()
-        result = download_candles(
-            broker, store, list(dict.fromkeys(symbols + extra)), DAY,
-            history_from, _today(), progress=progress,
-        )
-        print(f"Daily candles: {len(result.saved)} symbols updated, {len(result.failed)} failed, "
-              f"{len(result.readjusted)} had their history replaced after a split or bonus.")
-        for symbol, reason in list(result.failed.items())[:10]:
+        # Ask only for what is new: from each symbol's last stored day. Asking from
+        # the start of the history window would repeat a request for every stock
+        # that listed inside it, on every run.
+        starts: dict[date, list[str]] = {}
+        for symbol in dict.fromkeys(symbols + extra):
+            stored = store.coverage(symbol, DAY)
+            starts.setdefault(stored[1] if stored else history_from, []).append(symbol)
+        saved, failed, readjusted = 0, {}, 0
+        for start, group in sorted(starts.items()):
+            result = download_candles(broker, store, group, DAY, start, _today(), progress=progress)
+            saved, readjusted = saved + len(result.saved), readjusted + len(result.readjusted)
+            failed.update(result.failed)
+        print(f"Daily candles: {saved} symbols updated, {len(failed)} failed, "
+              f"{readjusted} had their history replaced after a split or bonus.")
+        for symbol, reason in list(failed.items())[:10]:
             print(f"  {symbol}: {reason}")
 
     def read(symbol: str) -> pd.DataFrame:

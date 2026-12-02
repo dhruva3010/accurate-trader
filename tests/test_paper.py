@@ -282,3 +282,38 @@ def test_command_line_opens_and_steps_an_account(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit, match="Bad --param"):
         main(["paper-start", "--dir", "paper/bad", "--strategy", "momentum", "--symbols", "A",
               "--param", "nope=1"])
+
+
+def test_update_asks_only_for_days_after_each_symbols_last_stored_day(tmp_path, monkeypatch, capsys):
+    store = CandleStore(tmp_path / "data")
+    day = Interval.parse("1d")
+    for symbol, frame in frames_through(DAYS[401]).items():
+        # E listed late, inside the history window. That must not cost an extra request.
+        store.write(symbol, day, frame.iloc[300:] if symbol == "E" else frame)
+    store.write("D", day, frames_through(DAYS[398])["D"], replace=True)  # D is three days behind
+    monkeypatch.setenv("AT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.chdir(tmp_path)
+    open_account(tmp_path / "paper/test")
+
+    asked = []
+
+    class Feed:
+        def instrument(self, symbol):
+            return symbol
+
+        def historical_candles(self, symbol, interval, start, end):
+            if interval != day:
+                return stock(0.0).iloc[:0]  # no 1-minute candles to measure slippage with
+            asked.append((symbol, start))
+            return stock(GROWTH[symbol])[lambda f: f.index >= pd.Timestamp(start, tz="Asia/Kolkata")]
+
+    monkeypatch.setattr("accurate_trader.cli._broker", lambda settings: Feed())
+    assert main(["paper-step", "--dir", "paper/test", "--update", "all"]) == 0
+
+    # One request per symbol, starting one stored day before its last (to compare closes).
+    assert sorted(asked) == [
+        ("A", DAYS[400].date()), ("B", DAYS[400].date()), ("C", DAYS[400].date()),
+        ("D", DAYS[397].date()), ("E", DAYS[400].date()),
+    ]
+    assert "Daily candles: 5 symbols updated, 0 failed, 0 had their history replaced" in capsys.readouterr().out
+    assert store.coverage("D", day)[1] == DAYS[-1].date()
