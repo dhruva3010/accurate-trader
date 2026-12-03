@@ -191,6 +191,24 @@ def test_todays_daily_candle_comes_from_the_current_session_path_after_the_close
     assert frame["close"].tolist() == [1369.1, 1349.1]
 
 
+def test_todays_minute_candles_come_from_the_current_session_path_too():
+    # A fill's slippage is measured from that day's 1-minute candles, which the
+    # history path does not hold until the next day.
+    today = candle_body(
+        ["2026-12-03T09:16:00+05:30", 520.4, 520.9, 520.0, 520.6, 9000, 0],
+        ["2026-12-03T09:15:00+05:30", 520.1, 520.8, 519.9, 520.4, 42000, 0],
+    )
+    session = FakeSession([FakeResponse(body=candle_body()), FakeResponse(body=today)])
+    api = UpstoxBroker(None, session=session, rate_limiter=RateLimiter(limits=((1.0, 1000),)),
+                       now=at_time("2026-12-03 16:30"))
+
+    frame = api.historical_candles(RELIANCE, Interval.parse("1m"), date(2026, 12, 3), date(2026, 12, 3))
+
+    assert session.calls[1][0].endswith("/historical-candle/intraday/NSE_EQ%7CINE002A01018/minutes/1")
+    assert [ts.strftime("%H:%M") for ts in frame.index] == ["09:15", "09:16"]
+    assert frame["volume"].tolist() == [42000.0, 9000.0]
+
+
 def test_todays_candle_is_not_asked_for_while_the_market_may_be_open():
     history = candle_body(["2026-12-01T00:00:00+05:30", 1378.0, 1388.0, 1367.7, 1369.1, 20591561, 0])
     session = FakeSession([FakeResponse(body=history)])

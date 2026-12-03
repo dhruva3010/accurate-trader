@@ -40,10 +40,11 @@ DAILY_HISTORY_START = date(2000, 1, 1)
 EQUITY_SERIES = ("EQ", "BE", "BZ")
 
 #: Upstox keeps the current session's candles on a separate path and moves them
-#: into history some hours after midnight. Today's daily candle is only asked
-#: for after this time, when the session and its closing auction are over.
-#: Checked on 2 December 2026 at 16:05 IST: the path answered without a token
-#: and its daily candle already carried the closing auction price.
+#: into history some hours after midnight. Today's daily and minute candles are
+#: only asked for after this time, when the session and its closing auction are
+#: over. Checked on 2 December 2026 at 16:05 IST: the path answered without a
+#: token, its daily candle already carried the closing auction price, and it
+#: held all 375 one-minute candles of the day.
 TODAY_READY_AT = time_of_day(16, 0)
 
 #: Upstox allows 50 requests a second, 500 a minute and 2,000 per 30 minutes.
@@ -240,25 +241,29 @@ class UpstoxBroker(Broker):
             parse_candles(self._get(self._candle_url(instrument, interval, lo, hi)))
             for lo, hi in request_windows(interval, start, end)
         ]
-        if interval.unit == "days":
+        if interval.unit in ("days", "minutes"):
             # First in the list, so that history wins once it holds the same day.
-            frames.insert(0, self._todays_candle(instrument, start, end))
+            frames.insert(0, self._todays_candles(instrument, interval, start, end))
         frames = [f for f in frames if not f.empty]
         if not frames:
             return empty_candles()
         candles = normalise_candles(pd.concat(frames))
         return candles if interval.is_intraday else _at_midnight(candles)
 
-    def _todays_candle(self, instrument: Instrument, start: date, end: date) -> pd.DataFrame:
-        """Today's daily candle from the current-session path, once the session is over."""
+    def _todays_candles(
+        self, instrument: Instrument, interval: Interval, start: date, end: date
+    ) -> pd.DataFrame:
+        """Today's candles from the current-session path, once the session is over."""
         now = pd.Timestamp(self._now()).tz_convert(MARKET_TZ)
         today = now.date()
         if not start <= today <= end or now.time() < TODAY_READY_AT or now.weekday() >= 5:
             return empty_candles()
         key = quote(instrument.key, safe="")
-        candles = _at_midnight(
-            parse_candles(self._get(f"{API_BASE}/historical-candle/intraday/{key}/days/1"))
+        candles = parse_candles(
+            self._get(f"{API_BASE}/historical-candle/intraday/{key}/{interval.unit}/{interval.n}")
         )
+        if not interval.is_intraday:
+            candles = _at_midnight(candles)
         # On a holiday the path may still hold the previous session. Keep only today.
         return candles[candles.index.date == today]
 
