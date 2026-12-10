@@ -169,7 +169,9 @@ at news-score --dir news --update                   # score earlier calls agains
 
 `news-run` needs an Anthropic API key in `.env` as `ANTHROPIC_API_KEY` (see https://platform.claude.com/docs/en/get-api-key). The model is `claude-opus-5-5` unless `AT_NEWS_MODEL` in `.env` or `--model` names another Claude model. If the model declines a batch on policy grounds, Anthropic retries it on that model's standard fallback within the same request.
 
-Run it after the evening's filings, at about 21:00 India time, and again before the open at about 08:30. Each run sends only items no earlier run has sent, so it can be run as often as you like. NSE's feed appears to hold only the current day's filings, so the evening run is the one that catches results published after the close.
+Run it in the evening at about 21:00 India time, once more shortly before midnight, and again before the open at about 08:30. Each run sends only items no earlier run has sent, so it can be run as often as you like.
+
+NSE's feed holds only the current day's filings and is emptied at midnight India time (checked on 11 December 2026: at 00:20 it held one filing). A filing that no run has read by midnight is never read, so the run shortly before midnight is the one that catches results published late in the evening, and the morning run sees only what was filed after midnight. Each run that has at least one new item pays a fixed cost for the list of NSE stocks in the prompt, about 73,000 tokens written to the cache.
 
 What it reads (checked on 10 December 2026):
 
