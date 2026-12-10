@@ -173,7 +173,7 @@ def _notes(result: RunResult, sources: tuple[Source, ...], model: str, dry_run: 
     left_out = [f"{result.already_seen} seen in an earlier run", f"{result.too_old} too old"]
     left_out += [f"{count} left out as {reason}" for reason, count in sorted(result.screened_out.items())]
     if result.over_limit:
-        left_out.append(f"{result.over_limit} over this run's limit, oldest first")
+        left_out.append(f"{result.over_limit} over this run's limit (the newest are sent, the rest wait)")
     notes.append("Not sent to the model: " + ", ".join(left_out) + ".")
     if dry_run:
         notes.append(f"Dry run: {len(result.new_items)} new items were found and none was sent to the model.")

@@ -585,6 +585,18 @@ def test_empty_journal_gives_an_empty_list_and_a_readable_page(tmp_path):
     assert "## May rise (0)" in page and "None." in page and "Evidence" not in page
 
 
+def test_page_counts_every_stock_when_it_shows_only_the_strongest():
+    now = at("2026-12-10 21:00")
+    rows = [("2026-12-10 20:00", f"UP{n}", "up", 1.0 + n, "order_win", f"u{n}", "news") for n in range(4)]
+    rows.append(("2026-12-10 20:00", "DOWN", "down", -1.0, "legal", "d0", "news"))
+    table = rank(journal(rows), now)
+    page = watchlist_markdown(table, now, {}, [], top_n=3)
+    assert "## May rise (4)" in page and "## May fall (1)" in page
+    assert "These are the 3 strongest of 4. The other 1 is in watchlist.csv." in page
+    assert page.count("strongest of") == 1  # the short list has no such line
+    assert "**UP3**" in page and "**UP0**" not in page  # the weakest is the one left off
+
+
 # ---- the scorecard ----------------------------------------------------
 
 SESSIONS = pd.DatetimeIndex(

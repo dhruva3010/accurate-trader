@@ -26,7 +26,7 @@ def last_open(now: pd.Timestamp) -> pd.Timestamp:
     day = now.normalize()
     while True:
         opening = day + pd.Timedelta(hours=OPEN_HOUR, minutes=OPEN_MINUTE)
-        if day.dayofweek < 5 and opening <= now:
+        if day.day_of_week < 5 and opening <= now:
             return opening
         day -= pd.Timedelta(days=1)
 
@@ -98,7 +98,8 @@ def _cell(text: object) -> str:
     return str(text).replace("|", "/").replace("\n", " ").strip()
 
 
-def _section(table: pd.DataFrame, names: dict[str, str]) -> list[str]:
+def _section(table: pd.DataFrame, names: dict[str, str], total: int) -> list[str]:
+    """One direction's table. ``total`` is how many stocks the run found, which can exceed the rows shown."""
     if table.empty:
         return ["None.", ""]
     lines = ["| # | Stock | Score | 7 days | Items | Event | Why |", "| --- | --- | --- | --- | --- | --- | --- |"]
@@ -112,6 +113,9 @@ def _section(table: pd.DataFrame, names: dict[str, str]) -> list[str]:
             f"{_cell(row.events).replace('_', ' ')} | {_cell(row.reason)} |"
         )
     lines.append("")
+    if total > len(table):
+        lines += [f"These are the {len(table)} strongest of {total}. The other {total - len(table)} "
+                  f"{'is' if total - len(table) == 1 else 'are'} in watchlist.csv.", ""]
     return lines
 
 
@@ -126,8 +130,9 @@ def _evidence(table: pd.DataFrame) -> list[str]:
 def watchlist_markdown(table: pd.DataFrame, now: pd.Timestamp, names: dict[str, str], notes: list[str],
                        top_n: int = TOP_N) -> str:
     """The watchlist page. ``notes`` are the lines about this run and the scorecard."""
-    up = table[table["direction"] == "up"].head(top_n)
-    down = table[table["direction"] == "down"].head(top_n)
+    all_up = table[table["direction"] == "up"]
+    all_down = table[table["direction"] == "down"]
+    up, down = all_up.head(top_n), all_down.head(top_n)
     held_down = table[(table["direction"] == "down") & table["held"]]
     lines = [
         "# News watchlist",
@@ -142,10 +147,10 @@ def watchlist_markdown(table: pd.DataFrame, now: pd.Timestamp, names: dict[str, 
     ]
     if not held_down.empty:
         lines += ["**Held in the paper account and called down:** " + ", ".join(held_down["symbol"]) + ".", ""]
-    lines += [f"## May rise ({len(up)})", ""] + _section(up, names)
-    lines += [f"## May fall ({len(down)})", "",
+    lines += [f"## May rise ({len(all_up)})", ""] + _section(up, names, len(all_up))
+    lines += [f"## May fall ({len(all_down)})", "",
               "Delivery shares cannot be sold short, so these are stocks to avoid or to review if held.", ""]
-    lines += _section(down, names)
+    lines += _section(down, names, len(all_down))
     shown = pd.concat([up, down])
     if not shown.empty:
         lines += ["## Evidence", "",
