@@ -14,6 +14,7 @@ class Settings:
     upstox_access_token: str | None
     data_dir: Path
     capital: float
+    news_model: str = "claude-opus-5-5"
 
     @classmethod
     def load(cls, env_file: str | os.PathLike[str] | None = ".env") -> "Settings":
@@ -24,4 +25,5 @@ class Settings:
             upstox_access_token=token,
             data_dir=Path(os.environ.get("AT_DATA_DIR", "./data")),
             capital=float(os.environ.get("AT_CAPITAL", "500000")),
+            news_model=os.environ.get("AT_NEWS_MODEL", "").strip() or "claude-opus-5-5",
         )

@@ -1,8 +1,8 @@
 # Accurate Trader
 
-Backtesting and paper trading bot for NSE cash equities and index ETFs.
+Backtesting and paper trading bot for NSE cash equities and index ETFs, with a news agent that writes a daily watchlist.
 
-Release 1 covers backtesting and paper trading only. It places no live orders.
+Release 1 covers backtesting, paper trading and the news watchlist only. It places no live orders.
 
 ## Status
 
@@ -12,7 +12,7 @@ Release 1 covers backtesting and paper trading only. It places no live orders.
 | 2 | Data layer and backtest engine | Done |
 | 3 | Shortlisted strategies and the evaluation command | Done. All five strategies run on real data (see Results on real data) |
 | 4 | Paper trading | Command done (see Paper trading). A paper account for `momentum` is the next thing to run |
-| 5 | News agent | Later |
+| 5 | News agent | Commands done (see News agent). Its calls are unproven until the scorecard has scored about 200 of them |
 
 ## Setup
 
@@ -28,7 +28,7 @@ cp .env.example .env             # then put your Upstox token in .env
 pytest                           # every test should pass
 ```
 
-Your Upstox token goes in `.env` as `UPSTOX_ACCESS_TOKEN`. That file is ignored by git. Never commit it or paste the token anywhere else.
+Your Upstox token goes in `.env` as `UPSTOX_ACCESS_TOKEN`, and your Anthropic API key for the news agent as `ANTHROPIC_API_KEY`. That file is ignored by git. Never commit it or paste either value anywhere else.
 
 ## Commands
 
@@ -53,6 +53,10 @@ at check-data
 at paper-start --dir paper/momentum --strategy momentum --symbols-file universes/all.txt \
     --param universe_size=200 --param enter_on_start=true --benchmark NIFTYBEES
 at paper-step --dir paper/momentum --update watch
+
+# Read the news feeds and write a watchlist, then score earlier calls against prices
+at news-run --dir news --paper-dir paper/momentum
+at news-score --dir news --update
 ```
 
 ## Strategies
@@ -153,6 +157,58 @@ What keeps it honest:
 
 What it does not do: it does not read a live order book, so the measured slippage is from candles, and it does not model an order too large for the opening trades. For a ₹5 lakh account in the 200 most traded stocks both are small.
 
+## News agent
+
+The news agent reads exchange filings and business news, asks Claude which stocks each item is likely to move over the next one to five sessions, and writes a ranked watchlist. It never places an order, and nothing else in the project reads its output yet.
+
+```bash
+at news-run --dir news --dry-run                    # read the feeds and list what is new, without the model
+at news-run --dir news --paper-dir paper/momentum   # score the new items and write news/watchlist.md
+at news-score --dir news --update                   # score earlier calls against prices, into news/scorecard.md
+```
+
+`news-run` needs an Anthropic API key in `.env` as `ANTHROPIC_API_KEY` (see https://platform.claude.com/docs/en/get-api-key). The model is `claude-opus-5-5` unless `AT_NEWS_MODEL` in `.env` or `--model` names another Claude model. If the model declines a batch on policy grounds, Anthropic retries it on that model's standard fallback within the same request.
+
+Run it after the evening's filings, at about 21:00 India time, and again before the open at about 08:30. Each run sends only items no earlier run has sent, so it can be run as often as you like. NSE's feed appears to hold only the current day's filings, so the evening run is the one that catches results published after the close.
+
+What it reads (checked on 10 December 2026):
+
+| Source | Kind | What the feed gives |
+| --- | --- | --- |
+| NSE corporate announcements | Filings | Company, subject and one line of text. About 1,200 a day |
+| Economic Times markets and stocks | News | Headline and summary |
+| Business Standard markets and companies | News | Headline and summary |
+| Mint markets and companies | News | Headline and summary |
+
+To change the list, put a `sources.json` in the agent's folder: a list of `{"name": ..., "url": ..., "kind": "filing" or "news"}`. Left out on purpose: BSE's announcement feed, which repeats NSE's filings for companies listed on both, inside about 10,000 mutual fund notices a day. Moneycontrol, whose RSS feeds have not been updated since 2024. Reuters, which publishes no public feed. Social media and tip channels.
+
+Files in the agent's folder:
+
+| File | What it holds |
+| --- | --- |
+| `watchlist.md`, `watchlist.csv` | Stocks that may rise and may fall, ranked, each with its reason, the quoted words and a link. Rewritten every run |
+| `calls.csv` | The journal: every call, with the time it was written. Appended to, never rewritten |
+| `scorecard.md`, `scorecard.csv` | Each call's result after 1, 3 and 5 sessions against NIFTYBEES, and whether the gate is met |
+| `items.jsonl` | Every item sent to the model, so none is sent twice |
+| `runs.csv` | One line per run, with the number of items and the model's token use |
+
+What keeps it honest:
+
+- **Calls are written down before they can be scored.** A call is scored from the open of the first session after it was logged, so it gets no credit for a move that had already happened.
+- **Every call quotes its evidence.** The program checks that the quoted words are in the item and that the symbol is a real NSE symbol. A call that fails either check is dropped and counted in the run's notes.
+- **The same story counts once.** A filing and three articles about one event give one call's worth of score, not four.
+- **Routine filings never reach the model.** Fund NAVs, trading-window notices, meeting schedules and the like are left out by subject, and so are filings that give only their subject line. The run's notes say how many.
+- **A gate before any use.** The watchlist stays information only until at least 200 calls are scored at three sessions with a positive average edge and a t-statistic above 2. Passing would make it a candidate filter for other strategies. That threshold is this project's own choice, not a published standard.
+
+Limits:
+
+- **It cannot be backtested.** A language model already knows how old news turned out, so the only fair test is forward, and that takes weeks.
+- **It reads headlines, not documents.** Many filings say only "has informed the Exchange about Credit Rating", with the detail in an attached PDF that the agent does not open.
+- **The effect in the research is small and short.** One day of news predicted about one to two days of returns in the studies behind the design, and less in India.
+- **Calls down are warnings, not trades.** Delivery shares cannot be sold short. `--paper-dir` marks the stocks a paper account holds, so a call down on one of them stands out.
+- **The watchlist does not know exchange holidays.** On the morning after one it lists only calls logged since the holiday's 09:15. The scorecard is not affected, because it takes sessions from the candles. The edge it reports is before trading costs.
+- **Feeds change.** A feed that fails is named in the run's notes and the others still run.
+
 ## Data limits
 
 Upstox serves daily candles from January 2000 and minute candles from January 2022. On 2 December 2026 the instrument file and the candle history both answered without an access token. Requests are split automatically to respect its per-request limits (one month for 1 to 15 minute candles, one quarter for longer intraday candles, under a decade for daily) and its rate limits.
@@ -198,6 +254,7 @@ src/accurate_trader/
   data/         local Parquet candle store and incremental download
   backtest/     engine, metrics and the lookahead check
   strategies/   strategy interface, indicators and the strategies
+  news/         news feeds, the model's calls, the watchlist and the scorecard
   evaluate.py   in-sample and out-of-sample evaluation and its report
   costs.py      charges and slippage
   cli.py        the `at` command
