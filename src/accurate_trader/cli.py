@@ -21,6 +21,7 @@ from .evaluate import evaluate, to_markdown
 from .models import MARKET_TZ, Interval
 from .news import ClaudeScorer, NewsError, run as news_run, score_calls, scorecard_markdown
 from .news.agent import held_symbols, read_calls
+from .news.scorecard import calls_ahead
 from .paper import Account, step as paper_step
 from .strategies import REGISTRY
 
@@ -443,7 +444,7 @@ def cmd_news_score(args: argparse.Namespace, settings: Settings) -> int:
         return 1
     scores = score_calls(calls, read, bench)
     now = pd.Timestamp.now(tz=MARKET_TZ)
-    page = scorecard_markdown(scores, len(calls), benchmark, now)
+    page = scorecard_markdown(scores, len(calls), benchmark, now, ahead=calls_ahead(calls, bench))
     (folder / "scorecard.md").write_text(page, encoding="utf-8")
     scores.to_csv(folder / "scorecard.csv", index=False)
     print(page)

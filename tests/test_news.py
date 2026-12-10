@@ -12,7 +12,7 @@ from accurate_trader.news import ClaudeScorer, NewsError, NewsItem, Scored, Sour
 from accurate_trader.news.agent import held_symbols, read_calls, seen_ids
 from accurate_trader.news.items import clean_text, shorten
 from accurate_trader.news.model import Call, ModelError, check_calls, quote_in_item, system_prompt, user_message
-from accurate_trader.news.scorecard import GATE_CALLS, entry_position, gate, score_calls, scorecard_markdown, summarise
+from accurate_trader.news.scorecard import GATE_CALLS, calls_ahead, entry_position, gate, score_calls, scorecard_markdown, summarise
 from accurate_trader.news.screen import skip_reason
 from accurate_trader.news.sources import load_sources, parse_time
 from accurate_trader.news.watchlist import last_open, watchlist_markdown
@@ -708,6 +708,28 @@ def test_summary_gate_and_page():
 
 def read_calls_empty():
     return journal([])
+
+
+def test_scorecard_says_how_many_calls_are_too_new_to_count():
+    # Candles end on Thursday 10 Dec. Calls logged that evening enter on Friday, which has no candle yet.
+    thursday = candles([100], [100], index=SESSIONS[:1])
+    calls = journal([
+        ("2026-12-10 08:30", "ACME", "up", 1.0, "order_win", "a1", "news"),     # enters at Thursday's open
+        ("2026-12-10 23:35", "ACME", "up", 1.0, "order_win", "a2", "news"),
+        ("2026-12-10 23:35", "CASK", "down", -1.0, "legal", "c1", "news"),
+    ])
+    assert calls_ahead(calls, thursday) == 2
+    assert calls_ahead(calls, FLAT) == 0 and calls_ahead(read_calls_empty(), FLAT) == 0
+    assert calls_ahead(calls, thursday.iloc[:0]) == 3
+
+    scores = score_calls(calls, lambda s: thursday, thursday)
+    assert list(scores["symbol"]) == ["ACME"]
+    page = scorecard_markdown(scores, len(calls), "NIFTYBEES", at("2026-12-10 23:47"),
+                              ahead=calls_ahead(calls, thursday))
+    assert ("3 calls are in the journal. 2 of them are for a session that has no NIFTYBEES candle yet, so they "
+            "are not scored or counted below. The other 1 make 1 stock-and-session calls after netting") in page
+    plain = scorecard_markdown(scores, 1, "NIFTYBEES", at("2026-12-10 23:47"))
+    assert "1 calls are in the journal. They make 1 stock-and-session calls" in plain
 
 
 # ---- the commands -----------------------------------------------------

@@ -37,6 +37,15 @@ def entry_position(logged_at: pd.Timestamp, sessions: pd.DatetimeIndex) -> int |
     return position if position < len(sessions) else None
 
 
+def calls_ahead(calls: pd.DataFrame, benchmark: pd.DataFrame) -> int:
+    """How many journal calls have a first session that has no candle yet, so they are not in the scores."""
+    if calls.empty:
+        return 0
+    if benchmark.empty:
+        return len(calls)
+    return int(calls["logged_at"].map(lambda t: entry_position(t, benchmark.index) is None).sum())
+
+
 def score_calls(calls: pd.DataFrame, read: Callable[[str], pd.DataFrame], benchmark: pd.DataFrame) -> pd.DataFrame:
     """One row per stock and entry session, with its returns where the candles exist yet.
 
@@ -119,15 +128,19 @@ def _number(value: float, layout: str) -> str:
     return "" if value is None or np.isnan(value) else format(value, layout)
 
 
-def scorecard_markdown(scores: pd.DataFrame, logged: int, benchmark_name: str, now: pd.Timestamp) -> str:
+def scorecard_markdown(scores: pd.DataFrame, logged: int, benchmark_name: str, now: pd.Timestamp,
+                       ahead: int = 0) -> str:
+    """The scorecard page. ``ahead`` is the count from ``calls_ahead``: calls too new to be in ``scores``."""
     summary = summarise(scores)
     met, sentence = gate(summary)
     waiting = int(scores[f"edge_{HORIZONS[0]}"].isna().sum()) if not scores.empty else 0
+    counted = (f"{ahead} of them are for a session that has no {benchmark_name} candle yet, so they are not "
+               f"scored or counted below. The other {logged - ahead} make" if ahead else "They make")
     lines = [
         "# News scorecard",
         "",
         f"Written {now.strftime('%Y-%m-%d %H:%M')} India time. {logged} calls are in the journal. "
-        f"They make {len(scores)} stock-and-session calls after netting, of which {waiting} have no "
+        f"{counted} {len(scores)} stock-and-session calls after netting, of which {waiting} have no "
         "candle yet for their first session.",
         "",
         "Each call is scored as if the stock were bought at the open of the first session after the call "
