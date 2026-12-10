@@ -3,9 +3,10 @@
 .env.*
 !.env.example
 
-# Local market data and backtest output
+# Local market data, backtest output and the news agent's folder
 /data/
 /runs/
+/news/
 
 # Python
 __pycache__/

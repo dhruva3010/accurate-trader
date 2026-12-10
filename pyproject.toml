@@ -5,10 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "accurate-trader"
 version = "0.1.0"
-description = "Backtesting and paper trading bot for NSE cash equities and index ETFs"
+description = "Backtesting, paper trading and a news watchlist for NSE cash equities and index ETFs"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "anthropic>=2.19",
     "numpy>=1.26",
     "pandas>=2.2",
     "pyarrow>=15",

@@ -19,6 +19,8 @@ from .costs import CostModel, Product, SlippageModel
 from .data import CandleStore, big_falls, clean_daily, download_candles
 from .evaluate import evaluate, to_markdown
 from .models import MARKET_TZ, Interval
+from .news import ClaudeScorer, NewsError, run as news_run, score_calls, scorecard_markdown
+from .news.agent import held_symbols, read_calls
 from .paper import Account, step as paper_step
 from .strategies import REGISTRY
 
@@ -360,6 +362,95 @@ def cmd_paper_step(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def _news_symbols(args: argparse.Namespace, settings: Settings) -> dict[str, str]:
+    """NSE symbols the model may name, with company names, from the Upstox instrument list."""
+    names = {i.symbol.upper(): i.name for i in _broker(settings).instruments() if i.segment == "NSE_EQ"}
+    if args.symbols or args.symbols_file:
+        wanted = set(_symbols(args))
+        names = {symbol: name for symbol, name in names.items() if symbol in wanted}
+    if not names:
+        raise SystemExit("No NSE symbols to watch. Check --symbols-file.")
+    return names
+
+
+def cmd_news_run(args: argparse.Namespace, settings: Settings) -> int:
+    folder = Path(args.dir)
+    try:
+        held = held_symbols(Path(args.paper_dir) if args.paper_dir else None)
+        result = news_run(
+            folder,
+            ClaudeScorer(model=args.model or settings.news_model),
+            _news_symbols(args, settings),
+            held=held,
+            max_age_hours=args.max_age_hours,
+            max_items=args.max_items,
+            dry_run=args.dry_run,
+        )
+    except NewsError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.dry_run:
+        for item in result.new_items:
+            when = item.published.strftime("%d %b %H:%M") if item.published is not None else "no time"
+            print(f"{when}  {item.source:<28}{item.title[:90]}")
+            if item.kind == "filing":
+                print(f"{'':<42}{item.summary[:150]}")
+        print()
+    for note in result.notes:
+        print(note)
+    up = result.watchlist[result.watchlist["direction"] == "up"]
+    down = result.watchlist[result.watchlist["direction"] == "down"]
+    print(f"\nWatchlist since the last market open: {len(up)} stocks may rise, {len(down)} may fall.")
+    for label, table in (("May rise", up), ("May fall", down)):
+        for row in table.head(10).itertuples(index=False):
+            print(f"  {label:<9}{row.symbol:<14}{row.score:+5.1f}  {row.reason[:100]}")
+    print(f"\nThe full list is in {folder}/watchlist.md. It is information only and places no orders.")
+    return 0
+
+
+def cmd_news_score(args: argparse.Namespace, settings: Settings) -> int:
+    folder = Path(args.dir)
+    calls = read_calls(folder)
+    if calls.empty:
+        print(f"No calls are logged in {folder}/ yet. Run `at news-run --dir {folder}` first.")
+        return 1
+    store = CandleStore(settings.data_dir)
+    benchmark = args.benchmark.upper()
+    symbols = sorted(set(calls["symbol"]))
+    if args.update:
+        broker = _broker(settings)
+        first = calls["logged_at"].min().date() - timedelta(days=7)
+        starts: dict[date, list[str]] = {}
+        for symbol in symbols + [benchmark]:
+            stored = store.coverage(symbol, DAY)
+            starts.setdefault(stored[1] if stored and stored[0] <= first else first, []).append(symbol)
+        saved, failed = 0, {}
+        for start, group in sorted(starts.items()):
+            result = download_candles(broker, store, group, DAY, start, _today())
+            saved += len(result.saved)
+            failed.update(result.failed)
+        print(f"Daily candles: {saved} symbols updated, {len(failed)} failed.")
+        for symbol, reason in list(failed.items())[:10]:
+            print(f"  {symbol}: {reason}")
+
+    def read(symbol: str) -> pd.DataFrame:
+        frame, _ = clean_daily(symbol, store.read(symbol, DAY))
+        return frame
+
+    bench = read(benchmark)
+    if bench.empty:
+        print(f"No daily candles stored for {benchmark}. Run with `--update`.")
+        return 1
+    scores = score_calls(calls, read, bench)
+    now = pd.Timestamp.now(tz=MARKET_TZ)
+    page = scorecard_markdown(scores, len(calls), benchmark, now)
+    (folder / "scorecard.md").write_text(page, encoding="utf-8")
+    scores.to_csv(folder / "scorecard.csv", index=False)
+    print(page)
+    print(f"Files are in {folder}/ (scorecard.md and scorecard.csv).")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="at", description="Accurate Trader")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -445,6 +536,24 @@ def build_parser() -> argparse.ArgumentParser:
                         "holdings (watch), or for every symbol of the account (all)")
     p.add_argument("--verbose", action="store_true", help="print one line per downloaded symbol")
     p.set_defaults(func=cmd_paper_step)
+
+    p = sub.add_parser("news-run", help="read the news feeds and write a watchlist (no orders, ever)")
+    p.add_argument("--dir", required=True, help="folder for the agent's files, e.g. news")
+    add_symbols(p)
+    p.add_argument("--paper-dir", help="a paper account's folder, to mark the stocks it holds")
+    p.add_argument("--model", help="Claude model to use (default from .env, else claude-opus-5-5)")
+    p.add_argument("--max-age-hours", type=float, default=72.0,
+                   help="ignore items older than this (default 72, which covers a weekend)")
+    p.add_argument("--max-items", type=int, default=600, help="most items sent to the model in one run (default 600)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="read and screen the feeds, list what is new, and stop before the model")
+    p.set_defaults(func=cmd_news_run)
+
+    p = sub.add_parser("news-score", help="score the logged news calls against what the stocks did")
+    p.add_argument("--dir", required=True, help="the news agent's folder")
+    p.add_argument("--update", action="store_true", help="download daily candles for the called stocks first")
+    p.add_argument("--benchmark", default="NIFTYBEES", help="symbol to compare with (default NIFTYBEES)")
+    p.set_defaults(func=cmd_news_score)
     return parser
 
 
