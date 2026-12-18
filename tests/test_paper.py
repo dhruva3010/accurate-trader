@@ -317,3 +317,33 @@ def test_update_asks_only_for_days_after_each_symbols_last_stored_day(tmp_path, 
     ]
     assert "Daily candles: 5 symbols updated, 0 failed, 0 had their history replaced" in capsys.readouterr().out
     assert store.coverage("D", day)[1] == DAYS[-1].date()
+
+
+def test_update_names_the_symbols_whose_history_was_replaced(tmp_path, monkeypatch, capsys):
+    store = CandleStore(tmp_path / "data")
+    day = Interval.parse("1d")
+    for symbol, frame in frames_through(DAYS[401]).items():
+        if symbol == "B":  # stored before a 2-for-1 split: every price is twice the broker's
+            frame = frame.assign(**{c: frame[c] * 2 for c in ("open", "high", "low", "close")})
+        store.write(symbol, day, frame)
+    monkeypatch.setenv("AT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.chdir(tmp_path)
+    open_account(tmp_path / "paper/test")
+
+    class Feed:
+        def instrument(self, symbol):
+            return symbol
+
+        def historical_candles(self, symbol, interval, start, end):
+            if interval != day:
+                return stock(0.0).iloc[:0]
+            return stock(GROWTH[symbol])[lambda f: f.index >= pd.Timestamp(start, tz="Asia/Kolkata")]
+
+    monkeypatch.setattr("accurate_trader.cli._broker", lambda settings: Feed())
+    assert main(["paper-step", "--dir", "paper/test", "--update", "all"]) == 0
+
+    out = capsys.readouterr().out
+    assert "1 had their history replaced after a split or bonus." in out
+    assert "  History replaced: B\n" in out
+    stored = store.read("B", day)["close"]
+    assert stored.iloc[0] == pytest.approx(stock(GROWTH["B"])["close"].iloc[0])

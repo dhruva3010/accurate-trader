@@ -324,13 +324,17 @@ def cmd_paper_step(args: argparse.Namespace, settings: Settings) -> int:
         for symbol in dict.fromkeys(symbols + extra):
             stored = store.coverage(symbol, DAY)
             starts.setdefault(stored[1] if stored else history_from, []).append(symbol)
-        saved, failed, readjusted = 0, {}, 0
+        saved, failed, readjusted = 0, {}, []
         for start, group in sorted(starts.items()):
             result = download_candles(broker, store, group, DAY, start, _today(), progress=progress)
-            saved, readjusted = saved + len(result.saved), readjusted + len(result.readjusted)
+            saved += len(result.saved)
+            readjusted.extend(result.readjusted)
             failed.update(result.failed)
         print(f"Daily candles: {saved} symbols updated, {len(failed)} failed, "
-              f"{readjusted} had their history replaced after a split or bonus.")
+              f"{len(readjusted)} had their history replaced after a split or bonus.")
+        if readjusted:
+            more = f" and {len(readjusted) - 10} more" if len(readjusted) > 10 else ""
+            print(f"  History replaced: {', '.join(sorted(readjusted)[:10])}{more}")
         for symbol, reason in list(failed.items())[:10]:
             print(f"  {symbol}: {reason}")
 
