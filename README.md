@@ -143,6 +143,7 @@ at paper-step --dir paper/momentum --update watch    # every trading day after 1
 | `status.md` | Account value, holdings, the orders for the next session's open, and the checks below |
 | `next-orders.csv` | The orders for the next session's open |
 | `orders.csv` | The journal: every order, with the time it was first published. Never rewritten |
+| `state.json` | The last day the journal covers. Orders for days up to it come from the journal alone |
 | `fills.csv` | Each fill, whether its order was published before that session opened, and measured slippage |
 | `positions.csv`, `equity.csv` | Holdings and the account value day by day |
 | `watch.txt` | The 400 most traded symbols and the holdings, which `--update watch` keeps fresh |
@@ -150,7 +151,7 @@ at paper-step --dir paper/momentum --update watch    # every trading day after 1
 What keeps it honest:
 
 - **Orders are published before they fill.** A fill counts as on time only if its order was in the journal before that session opened at 09:15. The rest are reported as late.
-- **The past cannot be rewritten quietly.** If the stored candles later give a different order from one in the journal, `status.md` says so.
+- **The past cannot be rewritten.** For every day the journal already covers, the account places the journal's orders and nothing else. Upstox adjusts a stock's whole price history after a split or bonus and revises some closing prices overnight, so the same rules run on today's candles can pick different orders for an old day. Those differences are listed under Notes in `status.md` and change nothing. Shares bought before a split are scaled, so 9 shares before a 20-for-1 split are held as 180. `state.json` holds the last day the journal covers.
 - **Half-published days are not used.** Upstox publishes a day's candles symbol by symbol. A day is used only when nearly all watched symbols have it. After 16:00 IST the day's candle is read from Upstox's current-session path, so orders for tomorrow can be published this evening.
 - **Splits and bonuses do not look like crashes.** When Upstox rewrites a stock's past prices, the daily update notices that a stored close has changed and downloads that stock's history again.
 - **Slippage is measured.** Fills are assumed at the opening price plus slippage. For each fill, the 1-minute candles of that day show what actually traded in the first minute and the first five minutes.

@@ -282,6 +282,9 @@ def to_markdown(ev: Evaluation) -> str:
         "symbol list taken from today's index also leaves out the ones it dropped. Both make past "
         "results look better than they were.",
         "- Slippage is an assumption until paper trading measures it.",
+        "- Prices are adjusted for splits and bonuses. A share that cost more than one slot of the "
+        "account at the time can look affordable in the test, so a small account could not have "
+        "bought every stock the test did.",
         "- Results are before tax.",
         "",
     ]

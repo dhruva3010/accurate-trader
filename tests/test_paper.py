@@ -155,7 +155,7 @@ def test_a_fill_whose_order_was_published_after_the_open_is_marked_late(tmp_path
     assert "0 had their order published before that session opened, 2 did not" in result.status
 
 
-def test_the_journal_is_never_rewritten_and_differences_are_reported(tmp_path):
+def test_the_journal_is_never_rewritten(tmp_path):
     folder = open_account(tmp_path / "acct")
     step(folder, frames_through(OPENING), now=evening(OPENING))
     journal = folder / "orders.csv"
@@ -166,13 +166,135 @@ def test_the_journal_is_never_rewritten_and_differences_are_reported(tmp_path):
     step(folder, frames_through(DAYS[405]), now=evening(DAYS[405]))
     assert journal.read_text(encoding="utf-8") == original
 
-    # An order that was published but that the stored candles no longer produce.
+
+def split(frame, ratio):
+    """The frame as the broker serves it after a ``ratio``-for-1 split: all history adjusted."""
+    out = frame.copy()
+    out[["open", "high", "low", "close"]] /= ratio
+    out["volume"] *= ratio
+    return out
+
+
+def test_a_published_order_stands_when_todays_candles_no_longer_give_it(tmp_path):
+    folder = open_account(tmp_path / "acct")
+    step(folder, frames_through(OPENING), now=evening(OPENING))
+    journal = folder / "orders.csv"
+    close = stock(GROWTH["E"])["close"][OPENING]
     journal.write_text(
-        original + f"{evening(OPENING).isoformat()},{OPENING.date()},E,BUY,7,90.0\n", encoding="utf-8"
+        journal.read_text(encoding="utf-8")
+        + f"{evening(OPENING).isoformat()},{OPENING.date()},E,BUY,7,{close}\n",
+        encoding="utf-8",
     )
     result = step(folder, frames_through(DAYS[405]), now=evening(DAYS[405]))
-    assert len(result.differences) == 1 and "BUY E" in result.differences[0]
-    assert "no longer produce it" in result.status
+
+    assert sorted(result.positions["symbol"]) == ["A", "B", "E"]
+    assert result.positions.set_index("symbol").at["E", "qty"] == 7
+    assert result.differences == []
+    assert result.notes == [
+        f"BUY E (signal {OPENING.date()}) was published and stands. "
+        "The candles stored now would not produce it."
+    ]
+    assert "## Notes" in result.status and "- BUY E" in result.status
+
+
+def test_a_rerun_on_revised_closes_does_not_change_what_was_published(tmp_path):
+    folder = open_account(tmp_path / "acct")
+    step(folder, frames_through(OPENING), now=evening(OPENING))
+    original = (folder / "orders.csv").read_text(encoding="utf-8")
+
+    # The same evening again, but now C's year looks far stronger than A's and B's.
+    frames = frames_through(OPENING)
+    frames["C"] = stock(0.0060)[lambda f: f.index <= OPENING]
+    again = step(folder, frames, now=evening(OPENING) + pd.Timedelta(hours=2))
+
+    assert (folder / "orders.csv").read_text(encoding="utf-8") == original
+    assert sorted(again.next_orders["symbol"]) == ["A", "B"] and again.new_orders == 0
+    assert again.differences == []
+    assert any("would also give BUY C" in note for note in again.notes)
+
+
+def test_a_split_in_a_holding_scales_its_shares_and_nothing_else(tmp_path):
+    plain = open_account(tmp_path / "plain")
+    folder = open_account(tmp_path / "acct")
+    for acct in (plain, folder):
+        step(acct, frames_through(OPENING), now=evening(OPENING))
+        step(acct, frames_through(DAYS[401]), now=evening(DAYS[401]))
+    journal = (folder / "orders.csv").read_text(encoding="utf-8")
+
+    frames = frames_through(DAYS[405])
+    frames["A"] = split(frames["A"], 4)  # A splits 4 for 1 while it is held
+    after = step(folder, frames, now=evening(DAYS[405]))
+    same = step(plain, frames_through(DAYS[405]), now=evening(DAYS[405]))
+
+    held, was = after.positions.set_index("symbol"), same.positions.set_index("symbol")
+    assert held.at["A", "qty"] == 4 * was.at["A", "qty"]
+    assert held.at["B", "qty"] == was.at["B", "qty"]
+    assert after.equity == pytest.approx(same.equity, rel=1e-4)
+    assert (folder / "orders.csv").read_text(encoding="utf-8") == journal
+    assert after.differences == [] and after.new_orders == 0
+    assert len(after.notes) == 1 and "adjusted for a split or bonus" in after.notes[0]
+    assert after.fills["on_time"].tolist() == same.fills["on_time"].tolist()
+
+
+def test_a_split_does_not_buy_a_stock_that_was_too_dear_when_orders_were_published(tmp_path):
+    # A costs more than one slot of the account on the opening day, so only B is ordered.
+    def frames(day, ratio=1):
+        out = frames_through(day)
+        out["A"] = split(out["A"], ratio / 1000)
+        return out
+
+    plain = open_account(tmp_path / "plain")
+    folder = open_account(tmp_path / "acct")
+    for acct in (plain, folder):
+        first = step(acct, frames(OPENING), now=evening(OPENING))
+        assert first.next_orders["symbol"].tolist() == ["B"]
+        step(acct, frames(DAYS[402]), now=evening(DAYS[402]))
+    journal = (folder / "orders.csv").read_text(encoding="utf-8")
+
+    # A splits 1000 for 1. On the adjusted prices it would have fitted a slot on the opening day.
+    after = step(folder, frames(DAYS[405], ratio=1000), now=evening(DAYS[405]))
+    same = step(plain, frames(DAYS[405]), now=evening(DAYS[405]))
+
+    assert after.positions["symbol"].tolist() == ["B"]
+    assert after.fills["symbol"].tolist() == ["B"] and after.fills["on_time"].tolist() == [True]
+    assert after.equity == pytest.approx(same.equity) and after.cash == pytest.approx(same.cash)
+    assert (folder / "orders.csv").read_text(encoding="utf-8") == journal
+    assert after.differences == []
+    assert len(after.notes) == 1 and "would also give BUY A" in after.notes[0]
+    assert "It was not published then, so it is ignored." in after.status
+
+    # From the next rebalance on, A is affordable and is bought like any other stock.
+    later = step(folder, frames(DAYS[-1], ratio=1000), now=evening(DAYS[-1]))
+    assert sorted(later.positions["symbol"]) == ["A", "B"]
+    bought = later.fills[later.fills["symbol"] == "A"]
+    assert len(bought) == 1 and bought["signal_date"].iloc[0] > DAYS[405].date().isoformat()
+
+
+def test_an_account_from_before_the_state_file_is_protected_too(tmp_path):
+    def frames(day, ratio=1):
+        out = frames_through(day)
+        out["A"] = split(out["A"], ratio / 1000)
+        return out
+
+    folder = open_account(tmp_path / "acct")
+    step(folder, frames(OPENING), now=evening(OPENING))
+    step(folder, frames(DAYS[402]), now=evening(DAYS[402]))
+    (folder / "state.json").unlink()
+
+    after = step(folder, frames(DAYS[405], ratio=1000), now=evening(DAYS[405]))
+    assert after.positions["symbol"].tolist() == ["B"] and after.new_orders == 0
+    assert (folder / "state.json").exists()
+
+
+def test_a_published_order_with_no_candles_left_is_reported(tmp_path):
+    folder = open_account(tmp_path / "acct")
+    step(folder, frames_through(OPENING), now=evening(OPENING))
+    frames = frames_through(DAYS[405])
+    del frames["B"]
+    result = step(folder, frames, now=evening(DAYS[405]))
+    assert result.positions["symbol"].tolist() == ["A"]
+    assert len(result.differences) == 1
+    assert result.differences[0].startswith(f"BUY B (signal {OPENING.date()}) was published, but no candles")
 
 
 def test_incomplete_days_do_not_move_the_account(tmp_path):
@@ -236,6 +358,29 @@ def test_slippage_is_measured_from_one_minute_candles(tmp_path):
     assert a["five_minute_bps"] == pytest.approx((10.0 + 4 * 30.0) / 5)
     assert result.unmeasured_fills["symbol"].tolist() == ["B"]
     assert "Measured on 1 fills" in result.status
+
+
+def test_measured_slippage_survives_a_later_split(tmp_path):
+    folder = open_account(tmp_path / "acct")
+    step(folder, frames_through(OPENING), now=evening(OPENING))
+    traded_open = float(stock(GROWTH["A"]).at[DAYS[401], "open"])
+
+    def minutes(symbol, day):
+        if symbol != "A":
+            return pd.DataFrame()
+        index = pd.date_range(f"{day} 09:15", periods=5, freq="1min", tz="Asia/Kolkata", name="ts")
+        # Stored as it traded, before the split: the open, then 20 basis points above it.
+        level = traded_open * np.array([1.0, 1.002, 1.002, 1.002, 1.002])
+        return pd.DataFrame({"open": level, "high": level, "low": level, "close": level,
+                             "volume": 100.0, "oi": 0.0}, index=index)
+
+    frames = frames_through(DAYS[405])
+    frames["A"] = split(frames["A"], 4)
+    result = step(folder, frames, now=evening(DAYS[405]), minute_reader=minutes)
+    a = result.fills.set_index("symbol").loc["A"]
+    assert a["open"] == pytest.approx(traded_open / 4)
+    assert a["first_minute_bps"] == pytest.approx(0.0, abs=1e-6)
+    assert a["five_minute_bps"] == pytest.approx(4 * 20.0 / 5)
 
 
 def test_benchmark_return_is_over_the_same_days(tmp_path):

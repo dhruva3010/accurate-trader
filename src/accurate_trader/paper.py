@@ -7,15 +7,28 @@ same engine the backtests use, and writes what the account holds, what it
 filled and which orders it wants at the next session's open.
 
 Replaying is simple and exact, but on its own it would let later data rewrite
-the past. Two things prevent that:
+the past. Upstox adjusts a stock's whole price history after a split or bonus,
+and revises some closing prices overnight, so the same rules run on today's
+candles can pick different orders for a day that is long gone. Three things
+prevent that:
 
 * ``orders.csv`` is a journal. An order is written there, with the time, the
   first time a step produces it, and is never changed afterwards. A fill only
   counts as on time if its order was in the journal before that session
-  opened. An order the replay no longer produces is reported as withdrawn.
+  opened.
+* The journal is the record of the past. ``state.json`` holds the last day
+  the journal covers. For every day up to it, a step places the journal's
+  orders and nothing else; the strategy still runs on those days, but only so
+  that what it would do now can be compared with what was published. Any
+  disagreement is reported as a note and changes nothing. A journal quantity
+  is scaled when the stock's prices have since been adjusted for a split or
+  bonus, so 9 shares bought before a 20-for-1 split are held as 180.
 * A step only uses days for which nearly every watched symbol has a candle.
   Upstox publishes a day's candles symbol by symbol, and ranking stocks on a
   half-published day would give orders that change once the rest arrives.
+
+Journal orders are replayed as delivery orders at the market, which is all
+the strategies run on paper so far use.
 
 Slippage is measured, not assumed: when 1-minute candles for a fill's day are
 stored, the fill's opening price is compared with what traded in the first
@@ -35,14 +48,21 @@ from typing import Callable
 import pandas as pd
 
 from .backtest import EngineConfig, MarketData, run_backtest
-from .costs import SlippageModel
+from .costs import Product, SlippageModel
 from .models import MARKET_TZ
 from .strategies import REGISTRY
+from .strategies.base import Strategy
 
 ACCOUNT_FILE = "account.json"
 JOURNAL_FILE = "orders.csv"
 JOURNAL_COLUMNS = ["published_at", "signal_date", "symbol", "side", "qty", "reference_price"]
+STATE_FILE = "state.json"
 SESSION_OPEN = time(9, 15)
+
+#: A journal order's quantity is scaled only when the stock's close on the
+#: signal day now differs from the published one by more than this share.
+#: Overnight revisions of a close are far smaller; splits and bonuses are larger.
+ADJUSTMENT_BAND = 0.03
 
 #: A day counts as complete when it has at least this share of the candles a
 #: normal recent day has.
@@ -99,6 +119,8 @@ class StepResult:
     fills: pd.DataFrame
     new_orders: int  # orders written to the journal by this step
     differences: list[str] = field(default_factory=list)  # problems a person should look at
+    #: Where today's candles disagree with what was published. Nothing to act on.
+    notes: list[str] = field(default_factory=list)
     watch: list[str] = field(default_factory=list)
     status: str = ""
 
@@ -143,6 +165,126 @@ def most_traded(frames: dict[str, pd.DataFrame], day: pd.Timestamp, size: int) -
     return sorted(sorted(scores), key=lambda s: -scores[s])[:size]
 
 
+# ---- the journal as the record of the past ---------------------------
+
+
+class _Quiet:
+    """A strategy's view of the account that notes its orders instead of placing them."""
+
+    def __init__(self, ctx) -> None:
+        self._ctx = ctx
+        self.wanted: dict[tuple[str, str], int] = {}
+
+    def __getattr__(self, name):
+        return getattr(self._ctx, name)
+
+    def _note(self, symbol: str, side: str, qty: int) -> None:
+        if qty > 0:
+            self.wanted[(symbol, side)] = self.wanted.get((symbol, side), 0) + int(qty)
+
+    def buy(self, symbol: str, qty: int, product: Product = Product.DELIVERY, **kwargs) -> None:
+        self._note(symbol, "BUY", qty)
+
+    def sell(self, symbol: str, qty: int, product: Product = Product.DELIVERY, **kwargs) -> None:
+        self._note(symbol, "SELL", qty)
+
+    def close(self, symbol: str, product: Product = Product.DELIVERY, tag: str = "exit") -> None:
+        qty = self._ctx.position(symbol, product)
+        self._note(symbol, "SELL" if qty > 0 else "BUY", abs(qty))
+
+    def cancel(self, order) -> None:
+        pass
+
+    def cancel_all(self, symbol: str | None = None) -> None:
+        pass
+
+
+class _Journaled(Strategy):
+    """The account's strategy, with the journal in charge of the days it covers."""
+
+    def __init__(self, inner: Strategy, journal: pd.DataFrame, through: date | None) -> None:
+        self.inner = inner
+        self.through = through
+        self.published: dict[str, list] = {}
+        for row in journal.itertuples():
+            self.published.setdefault(row.signal_date, []).append(row)
+        self.problems: list[str] = []
+        self.notes: list[str] = []
+
+    def prepare(self, data: MarketData) -> None:
+        self.inner.prepare(data)
+
+    def on_bar(self, ctx) -> None:
+        today = ctx.now.date()
+        if self.through is None or today > self.through:
+            self.inner.on_bar(ctx)
+            return
+
+        quiet = _Quiet(ctx)
+        self.inner.on_bar(quiet)
+        wanted = dict(quiet.wanted)
+        for row in self.published.get(today.isoformat(), []):
+            label = f"{row.side} {row.symbol} (signal {row.signal_date})"
+            close = ctx.last_close(row.symbol) if row.symbol in ctx.symbols else None
+            if not close:
+                self.problems.append(
+                    f"{label} was published, but no candles are stored for {row.symbol} now, "
+                    "so it is left out of the account. Check whether the stock was renamed or delisted."
+                )
+                wanted.pop((row.symbol, row.side), None)
+                continue
+            qty, scale = int(row.qty), float(row.reference_price) / close
+            now_qty = wanted.pop((row.symbol, row.side), None)
+            would = (
+                "The candles stored now would not produce it." if now_qty is None
+                else f"The candles stored now would give {now_qty}."
+            )
+            if abs(scale - 1.0) > ADJUSTMENT_BAND:
+                qty = max(1, round(qty * scale))
+                self.notes.append(
+                    f"{label} was published for {int(row.qty)} shares at "
+                    f"{float(row.reference_price):,.2f}. Its prices have since been adjusted for a "
+                    f"split or bonus, so it counts as {qty} shares at {close:,.2f}."
+                    + ("" if now_qty == qty else f" {would}")
+                )
+            elif now_qty is None:
+                self.notes.append(f"{label} was published and stands. {would}")
+            elif now_qty != qty:
+                self.notes.append(f"{label} was published for {qty} shares and stands. {would}")
+            if row.side == "BUY":
+                ctx.buy(row.symbol, qty, Product.DELIVERY, tag="journal")
+            else:
+                ctx.sell(row.symbol, qty, Product.DELIVERY, tag="journal", reduce_only=True)
+        for (symbol, side), qty in wanted.items():
+            self.notes.append(
+                f"The candles stored now would also give {side} {symbol} for {qty} shares on "
+                f"{today.isoformat()}. It was not published then, so it is ignored. The usual "
+                "cause is a split or bonus that makes an old price look affordable."
+            )
+
+
+def _read_journal(folder: Path) -> pd.DataFrame:
+    path = folder / JOURNAL_FILE
+    if path.exists():
+        return pd.read_csv(path, dtype={"signal_date": str, "symbol": str, "side": str})
+    return pd.DataFrame(columns=JOURNAL_COLUMNS)
+
+
+def _journal_through(folder: Path) -> date | None:
+    """The last day the journal covers: the newest day an earlier step used."""
+    path = folder / STATE_FILE
+    if path.exists():
+        value = json.loads(path.read_text(encoding="utf-8")).get("journal_through")
+        return date.fromisoformat(value) if value else None
+    # An account from before this file existed: its equity curve ends on that day.
+    equity = folder / "equity.csv"
+    if (folder / JOURNAL_FILE).exists() and equity.exists():
+        days = pd.read_csv(equity)["ts"]
+        if len(days):
+            return pd.Timestamp(days.iloc[-1]).date()
+    return None
+
+
 # ---- one step --------------------------------------------------------
 
 
@@ -180,7 +322,9 @@ def step(
         trade_from=account.trade_from,
         close_at_end=False,
     )
-    run = run_backtest(MarketData(frames), REGISTRY[account.strategy](**account.params), config)
+    through = _journal_through(folder)
+    strategy = _Journaled(REGISTRY[account.strategy](**account.params), _read_journal(folder), through)
+    run = run_backtest(MarketData(frames), strategy, config)
 
     orders = run.orders[run.orders["origin"] == "strategy"].copy()
     orders["signal_date"] = [ts.date().isoformat() for ts in orders["created_ts"]]
@@ -188,7 +332,12 @@ def step(
         float(frames[s]["close"].asof(ts)) for s, ts in zip(orders["symbol"], orders["created_ts"])
     ]
 
-    journal, new_orders, differences = _update_journal(folder, orders, now)
+    journal, new_orders = _update_journal(folder, orders, through, now)
+    differences, notes = strategy.problems, strategy.notes
+    through = max(through, day.date()) if through else day.date()
+    (folder / STATE_FILE).write_text(
+        json.dumps({"journal_through": through.isoformat()}, indent=1), encoding="utf-8"
+    )
     fills = _fills(run, orders, journal, frames, account.slippage_bps, minute_reader)
     pending = orders[orders["status"] == "PENDING"]
     next_orders = pending[["signal_date", "symbol", "side", "qty", "reference_price"]].copy()
@@ -227,6 +376,7 @@ def step(
         fills=fills,
         new_orders=new_orders,
         differences=differences,
+        notes=notes,
         watch=new_watch,
     )
     result.status = _status(result)
@@ -241,24 +391,20 @@ def step(
 
 
 def _update_journal(
-    folder: Path, orders: pd.DataFrame, now: pd.Timestamp
-) -> tuple[pd.DataFrame, int, list[str]]:
-    """Add orders seen for the first time and compare the rest with the replay."""
+    folder: Path, orders: pd.DataFrame, through: date | None, now: pd.Timestamp
+) -> tuple[pd.DataFrame, int]:
+    """Write down the orders of days the journal did not cover yet."""
     path = folder / JOURNAL_FILE
-    if path.exists():
-        journal = pd.read_csv(path, dtype={"signal_date": str, "symbol": str, "side": str})
-    else:
-        journal = pd.DataFrame(columns=JOURNAL_COLUMNS)
-
-    def key(row) -> tuple[str, str, str]:
-        return (row["signal_date"], row["symbol"], row["side"])
-
-    wanted = orders.groupby(["signal_date", "symbol", "side"], sort=False).agg(
+    journal = _read_journal(folder)
+    known = set(zip(journal["signal_date"], journal["symbol"], journal["side"]))
+    fresh = orders if through is None else orders[orders["signal_date"] > through.isoformat()]
+    wanted = fresh.groupby(["signal_date", "symbol", "side"], sort=False).agg(
         qty=("qty", "sum"), reference_price=("reference_price", "first")
     ).reset_index()
-    known = {key(row): int(row["qty"]) for _, row in journal.iterrows()}
-
-    added = [row for _, row in wanted.iterrows() if key(row) not in known]
+    added = [
+        row for _, row in wanted.iterrows()
+        if (row["signal_date"], row["symbol"], row["side"]) not in known
+    ]
     if added:
         rows = pd.DataFrame(added)[["signal_date", "symbol", "side", "qty", "reference_price"]]
         rows.insert(0, "published_at", now.isoformat(timespec="seconds"))
@@ -266,21 +412,7 @@ def _update_journal(
         tmp = path.with_suffix(".csv.tmp")
         journal.to_csv(tmp, index=False)
         tmp.replace(path)
-
-    differences = []
-    replayed = {key(row): int(row["qty"]) for _, row in wanted.iterrows()}
-    for item, qty in known.items():
-        label = f"{item[2]} {item[1]} (signal {item[0]})"
-        if item not in replayed:
-            differences.append(
-                f"{label} was published, but the candles stored now no longer produce it."
-            )
-        elif replayed[item] != qty:
-            differences.append(
-                f"{label} was published for {qty} shares; the candles stored now give "
-                f"{replayed[item]}."
-            )
-    return journal, len(added), differences
+    return journal, len(added)
 
 
 def _fills(
@@ -341,6 +473,13 @@ def _measured_bps(minutes: pd.DataFrame, opened: float, buy: bool) -> tuple[floa
     """
     start = pd.Timestamp.combine(minutes.index[0].date(), SESSION_OPEN).tz_localize(MARKET_TZ)
     sign = 1.0 if buy else -1.0
+    # Minute candles are stored as they traded. After a split or bonus the daily
+    # prices are adjusted and the minute ones are not, so bring them to one scale.
+    session = minutes[minutes.index >= start]
+    if not session.empty and opened > 0 and float(session["open"].iloc[0]) > 0:
+        scale = opened / float(session["open"].iloc[0])
+        if abs(scale - 1.0) > ADJUSTMENT_BAND:
+            minutes = minutes.assign(**{c: minutes[c] * scale for c in ("open", "high", "low", "close")})
     out = []
     for length in (1, 5):
         part = minutes[(minutes.index >= start) & (minutes.index < start + pd.Timedelta(minutes=length))]
@@ -444,8 +583,12 @@ def _status(r: StepResult) -> str:
 
     lines += ["", "## Checks", ""]
     lines += [f"- {d}" for d in r.differences] or [
-        "- Every published order still matches the replay, and every holding has a current candle."
+        "- Every published order is in the account as published, and every holding has a current candle."
     ]
+    if r.notes:
+        lines += ["", "## Notes", "", "Where today's candles disagree with what was published. "
+                  "The published orders stand, so there is nothing to do.", ""]
+        lines += [f"- {n}" for n in r.notes]
     return "\n".join(lines) + "\n"
 
 
